@@ -46,3 +46,39 @@ jobs:
 
       - name: Tests
         run: cargo test --locked
+
+      # The run part is tested against a real containerd: the release below,
+      # started on a socket of its own, next to the runner's Docker. runc is
+      # the runner's.
+      - name: containerd
+        env:
+          CONTAINERD_VERSION: 2.3.8
+          CONTAINERD_SHA256: 71ff9e76ddf3091f3e8a19dac67a13ebdaa2c3c6d1202b582d30321208fe6597
+        run: |
+          curl -fsSL -o containerd.tar.gz \
+            "https://github.com/containerd/containerd/releases/download/v${CONTAINERD_VERSION}/containerd-${CONTAINERD_VERSION}-linux-amd64.tar.gz"
+          echo "${CONTAINERD_SHA256}  containerd.tar.gz" | sha256sum --check -
+          sudo tar -xzf containerd.tar.gz -C /usr/local
+          command -v runc || sudo apt-get install -y --no-install-recommends runc
+          sudo mkdir -p /run/origin-test
+          sudo sh -c 'nohup /usr/local/bin/containerd \
+            --address /run/origin-test/containerd.sock \
+            --root /var/lib/origin-test-containerd \
+            --state /run/origin-test/state \
+            > /run/origin-test/containerd.log 2>&1 &'
+          for _ in $(seq 30); do
+            sudo test -S /run/origin-test/containerd.sock && exit 0
+            sleep 1
+          done
+          sudo cat /run/origin-test/containerd.log
+          exit 1
+
+      - name: Run the container through containerd
+        run: |
+          sudo env "PATH=/usr/local/bin:$PATH" "HOME=$HOME" \
+            ORIGIN_TEST_CONTAINERD_SOCKET=/run/origin-test/containerd.sock \
+            "$(command -v cargo)" test --locked --test containerd -- --ignored --nocapture
+
+      - name: containerd's log
+        if: failure()
+        run: sudo cat /run/origin-test/containerd.log

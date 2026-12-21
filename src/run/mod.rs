@@ -1,0 +1,244 @@
+//! Running the container: the one container of the instance, started afresh
+//! through containerd, its output sent to journald and the serial console.
+//!
+//! [`run_container`] does one start, from the image in the content store to
+//! the container's exit:
+//!
+//! 1. removes the container, task and snapshot of an earlier start, so the
+//!    container's file system is made from the image every time and only the
+//!    volumes keep data (`docker run --rm`);
+//! 2. reads the image's config, and puts a snapshot on top of its layers;
+//! 3. works out the user, the command, the environment and the mounts, and
+//!    writes them as an OCI spec ([`spec`]);
+//! 4. creates the container and its task and starts it, reading its output
+//!    from FIFOs ([`output`]);
+//! 5. waits for it to exit and answers the exit code.
+
+pub mod containerd;
+pub mod files;
+pub mod host;
+pub mod image_config;
+pub mod output;
+pub mod seccomp;
+pub mod spec;
+pub mod user;
+
+use std::env::consts;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::config::model::ContainerConfig;
+use crate::console::Console;
+use crate::image::PinnedImage;
+use crate::volumes;
+use containerd::Containerd;
+use output::{LineSink, Reader, Stream, open_fifo};
+use spec::{Bind, SpecInput, build_spec, merge_env, process_args};
+use user::{resolve_user, user_spec};
+
+/// The container's id, its snapshot's key. There is only ever one.
+pub const CONTAINER_ID: &str = "origin-container";
+
+#[derive(Debug)]
+pub struct RunError(String);
+
+impl RunError {
+    pub fn new(message: impl Into<String>) -> Self {
+        RunError(message.into())
+    }
+
+    pub fn other(error: impl fmt::Display) -> Self {
+        RunError(error.to_string())
+    }
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RunError {}
+
+impl From<image_config::ImageError> for RunError {
+    fn from(error: image_config::ImageError) -> Self {
+        RunError(error.to_string())
+    }
+}
+
+/// Where a run keeps its files on the host. All of it is under `/run`: none
+/// of it survives a reboot, none of it may.
+#[derive(Clone, Debug)]
+pub struct RunPaths {
+    /// containerd's socket.
+    pub socket: PathBuf,
+    /// The tmpfs for the block's inline files.
+    pub files: PathBuf,
+    /// The FIFOs of the container's output.
+    pub io: PathBuf,
+    /// Where a snapshot is mounted to read the image's passwd and group.
+    pub probe: PathBuf,
+    /// Where the volumes are mounted.
+    pub volumes: PathBuf,
+    /// `/etc/resolv.conf` and `/etc/hosts`, which the container gets from the host.
+    pub host_etc: PathBuf,
+}
+
+impl Default for RunPaths {
+    fn default() -> Self {
+        RunPaths {
+            socket: crate::image::containerd::SOCKET.into(),
+            files: "/run/origin/files".into(),
+            io: "/run/origin/io".into(),
+            probe: "/run/origin/probe".into(),
+            volumes: volumes::MOUNT_DIR.into(),
+            host_etc: "/etc".into(),
+        }
+    }
+}
+
+/// The binds of the volumes, `resolv.conf` and `hosts`.
+fn host_binds(config: &ContainerConfig, paths: &RunPaths) -> Result<Vec<Bind>, RunError> {
+    let mut binds = Vec::new();
+    for mount in &config.volume_mounts {
+        let id = volumes::volume_id(&mount.volume).map_err(RunError::other)?;
+        binds.push(Bind {
+            source: paths.volumes.join(id).to_string_lossy().into_owned(),
+            destination: mount.mount_path.clone(),
+            read_only: mount.read_only,
+        });
+    }
+    for name in ["resolv.conf", "hosts"] {
+        let source = paths.host_etc.join(name);
+        if source.exists() {
+            binds.push(Bind {
+                source: source.to_string_lossy().into_owned(),
+                destination: format!("/etc/{name}"),
+                read_only: true,
+            });
+        }
+    }
+    Ok(binds)
+}
+
+/// One start of the container, up to its exit. Answers the exit code.
+pub fn run_container(
+    config: &ContainerConfig,
+    image: &PinnedImage,
+    paths: &RunPaths,
+    sink: Arc<dyn LineSink>,
+    console: &Console,
+) -> Result<u32, RunError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(RunError::other)?;
+    runtime.block_on(run(config, image, paths, sink, console))
+}
+
+async fn run(
+    config: &ContainerConfig,
+    image: &PinnedImage,
+    paths: &RunPaths,
+    sink: Arc<dyn LineSink>,
+    console: &Console,
+) -> Result<u32, RunError> {
+    let containerd = Containerd::connect(&paths.socket).await?;
+
+    console.supervisor("removing what an earlier start of the container left");
+    containerd.remove_previous(CONTAINER_ID).await?;
+
+    let name = image.pinned.to_string();
+    let settings = containerd.image_settings(&name).await?;
+    let parent = image_config::chain_id(&settings.diff_ids)
+        .ok_or_else(|| RunError::new(format!("image {name} has no layers")))?;
+    let mounts = containerd.prepare_snapshot(CONTAINER_ID, &parent).await?;
+
+    let (passwd, group) = host::read_user_database(&mounts, &paths.probe)
+        .map_err(|error| RunError::new(format!("cannot read the image's users: {error}")))?;
+    let user = resolve_user(
+        &user_spec(config.user, &settings.user),
+        passwd.as_deref(),
+        group.as_deref(),
+    )
+    .map_err(RunError::other)?;
+
+    let hostname = host::hostname();
+    let home = user.home.clone().unwrap_or_else(|| "/".to_string());
+    let working_dir = config
+        .working_dir
+        .clone()
+        .filter(|dir| !dir.is_empty())
+        .or_else(|| Some(settings.working_dir.clone()).filter(|dir| !dir.is_empty()))
+        .unwrap_or_else(|| "/".to_string());
+    let args =
+        process_args(config, &settings.entrypoint, &settings.cmd).map_err(RunError::other)?;
+    let env = merge_env(&settings.env, &config.env, &hostname, &home).map_err(RunError::other)?;
+
+    let mut binds = host_binds(config, paths)?;
+    binds.extend(
+        files::prepare(&paths.files, &config.files)
+            .map_err(|error| RunError::new(format!("cannot write the block's files: {error}")))?,
+    );
+
+    let spec = build_spec(SpecInput {
+        args,
+        env,
+        cwd: working_dir,
+        user: &user,
+        hostname: &hostname,
+        arch: consts::ARCH,
+        binds,
+    })
+    .map_err(RunError::other)?;
+
+    let (stdout_path, stderr_path) = (paths.io.join("stdout"), paths.io.join("stderr"));
+    let readers = open_readers(&paths.io, &stdout_path, &stderr_path, &sink)?;
+
+    containerd
+        .create_container(CONTAINER_ID, &name, &spec)
+        .await?;
+    console.supervisor(&format!("starting the container from {name}"));
+    let started = containerd
+        .start_task(CONTAINER_ID, mounts, &stdout_path, &stderr_path)
+        .await;
+    let exit = match started {
+        Ok(()) => containerd.wait_and_delete_task(CONTAINER_ID).await,
+        Err(error) => Err(error),
+    };
+    // The task is gone: what is left in the FIFOs is all the output there is.
+    for reader in readers {
+        reader.finish();
+    }
+    let code = exit?;
+    console.supervisor(&format!("the container exited with code {code}"));
+    Ok(code)
+}
+
+fn open_readers(
+    dir: &Path,
+    stdout: &Path,
+    stderr: &Path,
+    sink: &Arc<dyn LineSink>,
+) -> Result<Vec<Reader>, RunError> {
+    let failed = |error: std::io::Error| {
+        RunError::new(format!("cannot make the container's output pipes: {error}"))
+    };
+    // Old pipes, with whatever an earlier container left in them, go.
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).map_err(failed)?;
+    Ok(vec![
+        Reader::start(
+            open_fifo(stdout).map_err(failed)?,
+            Stream::Stdout,
+            sink.clone(),
+        ),
+        Reader::start(
+            open_fifo(stderr).map_err(failed)?,
+            Stream::Stderr,
+            sink.clone(),
+        ),
+    ])
+}
