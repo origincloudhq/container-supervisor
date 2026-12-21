@@ -1,0 +1,6 @@
+# The Rust the supervisor is built, checked and tested with, in CI and
+# locally. Pinning it keeps a new compiler's lints from turning main red on
+# their own.
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]
