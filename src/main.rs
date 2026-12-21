@@ -12,11 +12,13 @@ use origin_container_supervisor::console::Console;
 use origin_container_supervisor::image::containerd::{ContainerdPuller, SOCKET};
 use origin_container_supervisor::image::ensure_image;
 use origin_container_supervisor::image::record::{DigestRecord, STATE_DIR};
+use origin_container_supervisor::launch;
 use origin_container_supervisor::metadata::MetadataClient;
 use origin_container_supervisor::metadata::http::HttpTransport;
 use origin_container_supervisor::run::output::{JOURNAL_SOCKET, Journal, JournalAndConsole};
 use origin_container_supervisor::run::stop::stop_container;
 use origin_container_supervisor::run::{RunPaths, run_container};
+use origin_container_supervisor::secrets::SecretFetcher;
 use origin_container_supervisor::supervise::{Found, Shutdown, SystemPowerOff, signal, supervise};
 use origin_container_supervisor::volumes::{self, SystemHost};
 
@@ -33,6 +35,11 @@ const JOURNAL_IDENTIFIER: &str = "origin-container";
 const CONSOLE_BUFFER: usize = 64 * 1024;
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1).peekable();
+    // Inside the container: nothing of the daemon may run before the command.
+    if args.next_if(|arg| arg == launch::FLAG).is_some() {
+        return launch::run(args.collect());
+    }
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V") => {
             println!("origin-container-supervisor {}", env!("CARGO_PKG_VERSION"));
@@ -121,6 +128,7 @@ fn run() -> ExitCode {
             };
             let sink = Arc::new(JournalAndConsole::new(journal, console.clone()));
             let paths = RunPaths::default();
+            let secrets = Arc::new(SecretFetcher::platform());
             supervise(
                 config.container.restart_policy,
                 || {
@@ -131,6 +139,7 @@ fn run() -> ExitCode {
                         sink.clone(),
                         &console,
                         &shutdown,
+                        &secrets,
                     )
                 },
                 &clock,

@@ -8,30 +8,117 @@
 //!
 //! The image is a public mirror of Docker's `busybox`, pulled by tag first
 //! and then by the digest the tag resolved to.
+//!
+//! The secrets test binds this package's binary into the container as the
+//! launcher, so it must be static: run with
+//! `--target x86_64-unknown-linux-musl`. It also searches containerd's root
+//! directory, `ORIGIN_TEST_CONTAINERD_ROOT` or `/var/lib/containerd`.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use origin_container_supervisor::clock::SystemClock;
 use origin_container_supervisor::config::model::{
-    ContainerConfig, EnvValue, File, FileSource, ImageRef, RestartPolicy, User, VolumeMount,
+    ContainerConfig, EnvValue, File, FileSource, ImageRef, RestartPolicy, SecretRef, User,
+    VolumeMount,
 };
 use origin_container_supervisor::console::Console;
+use origin_container_supervisor::https::{Https, HttpsError};
 use origin_container_supervisor::image::containerd::{ContainerdPuller, SOCKET};
 use origin_container_supervisor::image::record::DigestRecord;
 use origin_container_supervisor::image::{PinnedImage, ensure_image};
+use origin_container_supervisor::metadata::http::{Method, Request, Response, Transport};
 use origin_container_supervisor::run::output::{Journal, JournalAndConsole};
-use origin_container_supervisor::run::{RunPaths, run_container};
+use origin_container_supervisor::run::{RunError, RunPaths, run_container};
+use origin_container_supervisor::secrets::SecretFetcher;
 use origin_container_supervisor::supervise::Shutdown;
+use sha2::{Digest, Sha256};
 
 fn socket() -> String {
     std::env::var("ORIGIN_TEST_CONTAINERD_SOCKET").unwrap_or_else(|_| SOCKET.to_string())
 }
+
+/// The secret values the stub API serves: of the `env` value, spaces, a
+/// quote and a newline included, and of the file, bytes that are no text.
+const ENV_PAYLOAD: &[u8] = b"origin-secret-env-5d1e a'b \"c\" $d\nsecond line";
+const FILE_PAYLOAD: &[u8] = b"origin-secret-file-9b42\0\xff\n";
+
+/// The metadata service and Secret Manager.
+struct Stub;
+
+impl Transport for Stub {
+    fn send(&self, request: &Request) -> io::Result<Response> {
+        let body = match request.method {
+            Method::Put => "session".to_string(),
+            Method::Get => r#"{"access_token":"t","token_type":"Bearer"}"#.to_string(),
+        };
+        Ok(Response {
+            status: 200,
+            body: body.into_bytes(),
+        })
+    }
+}
+
+impl Https for Stub {
+    fn get(&self, url: &str, _: &[(&str, &str)], _: u64) -> Result<Response, HttpsError> {
+        let payload = if url.contains("/secrets/env/") {
+            ENV_PAYLOAD
+        } else {
+            FILE_PAYLOAD
+        };
+        let body = format!(r#"{{"payload":{{"data":"{}"}}}}"#, STANDARD.encode(payload));
+        Ok(Response {
+            status: 200,
+            body: body.into_bytes(),
+        })
+    }
+}
+
+fn stub_secrets() -> SecretFetcher {
+    SecretFetcher::new(Box::new(Stub), Arc::new(Stub))
+}
+
+fn secret(name: &str) -> SecretRef {
+    SecretRef::new(format!(
+        "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/{name}/versions/latest"
+    ))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The files below `dir` that hold `needle`.
+fn files_with(dir: &Path, needle: &[u8], found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            files_with(&entry.path(), needle, found);
+        } else if kind.is_file()
+            && fs::read(entry.path())
+                .unwrap()
+                .windows(needle.len())
+                .any(|window| window == needle)
+        {
+            found.push(entry.path());
+        }
+    }
+}
+
+/// There is one container, so one test runs it at a time.
+static CONTAINER: Mutex<()> = Mutex::new(());
 
 const REGISTRY: &str = "public.ecr.aws";
 const REPOSITORY: &str = "docker/library/busybox";
@@ -81,6 +168,15 @@ struct Run {
 /// Runs `config` and collects what reached journald (a socket of the test's
 /// own) and the console.
 fn run(config: &ContainerConfig, image: &PinnedImage, paths: &RunPaths, dir: &Path) -> Run {
+    try_run(config, image, paths, dir).expect("the container runs")
+}
+
+fn try_run(
+    config: &ContainerConfig,
+    image: &PinnedImage,
+    paths: &RunPaths,
+    dir: &Path,
+) -> Result<Run, RunError> {
     let console = Console::new(1 << 20);
     let socket = dir.join("journal");
     let _ = fs::remove_file(&socket);
@@ -93,8 +189,15 @@ fn run(config: &ContainerConfig, image: &PinnedImage, paths: &RunPaths, dir: &Pa
         console.clone(),
     ));
 
-    let code = run_container(config, image, paths, sink, &console, &Shutdown::new())
-        .expect("the container runs");
+    let code = run_container(
+        config,
+        image,
+        paths,
+        sink,
+        &console,
+        &Shutdown::new(),
+        &Arc::new(stub_secrets()),
+    )?;
 
     let mut journal = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
@@ -103,11 +206,11 @@ fn run(config: &ContainerConfig, image: &PinnedImage, paths: &RunPaths, dir: &Pa
     }
     let mut written = Vec::new();
     console.drain_into(&mut written).unwrap();
-    Run {
+    Ok(Run {
         code,
         journal,
         console: String::from_utf8(written).unwrap(),
-    }
+    })
 }
 
 fn paths(dir: &Path) -> RunPaths {
@@ -117,6 +220,7 @@ fn paths(dir: &Path) -> RunPaths {
         io: dir.join("io"),
         probe: dir.join("probe"),
         volumes: dir.join("volumes"),
+        launcher: env!("CARGO_BIN_EXE_origin-container-supervisor").into(),
         ..RunPaths::default()
     }
 }
@@ -124,6 +228,9 @@ fn paths(dir: &Path) -> RunPaths {
 #[test]
 #[ignore = "needs root, containerd and a registry"]
 fn runs_the_container_by_tag_and_by_digest() {
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let paths = paths(dir.path());
     let setup = Console::new(1 << 20);
@@ -247,4 +354,98 @@ fn runs_the_container_by_tag_and_by_digest() {
             second.console
         );
     }
+}
+
+#[test]
+#[ignore = "needs root, containerd, a registry and a static build"]
+fn runs_the_container_with_secrets_that_never_reach_the_disk() {
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(dir.path());
+    let image = pull(
+        &image_ref(Some(TAG), None),
+        &dir.path().join("state"),
+        &Console::new(1 << 20),
+    );
+
+    // Found on PATH by the launcher. The values are compared by their hash,
+    // as an expected value in the arguments would be in the spec.
+    let mut config = container(image_ref(Some(TAG), None));
+    config.command = Some(vec!["sh".into(), "-c".into()]);
+    config.args = Some(vec![
+        [
+            "echo \"pid=$$\"",
+            "echo \"env=$(printf %s \"$SECRET_VALUE\" | sha256sum | cut -d' ' -f1)\"",
+            "echo \"plain=$PLAIN\"",
+            "echo \"file=$(sha256sum /etc/origin/key | cut -d' ' -f1)\"",
+            "echo \"stat=$(stat -c '%a %u %g' /etc/origin/key)\"",
+            "(echo more >> /etc/origin/key) 2>&1 | sed 's/^/write: /'",
+            "exit 5",
+        ]
+        .join("\n"),
+    ]);
+    config
+        .env
+        .insert("SECRET_VALUE".to_string(), EnvValue::Secret(secret("env")));
+    // Shows that the search below finds what is saved with the spec.
+    let marker = "origin-plain-marker-31c8";
+    config
+        .env
+        .insert("PLAIN".to_string(), EnvValue::Plain(marker.to_string()));
+    config.files = vec![File {
+        path: "/etc/origin/key".to_string(),
+        mode: 0o600,
+        source: FileSource::Secret(secret("file")),
+    }];
+
+    for (user, owner) in [(None, "0 0"), (Some((1000, 1001)), "1000 1001")] {
+        config.user = user.map(|(uid, gid)| User {
+            uid,
+            gid: Some(gid),
+        });
+        let run = run(&config, &image, &paths, dir.path());
+        assert_eq!(run.code, 5, "{}", run.console);
+        let journal = run.journal.join("");
+        for expected in [
+            "MESSAGE=pid=1\n".to_string(),
+            format!("MESSAGE=env={}\n", sha256(ENV_PAYLOAD)),
+            format!("MESSAGE=plain={marker}\n"),
+            format!("MESSAGE=file={}\n", sha256(FILE_PAYLOAD)),
+            format!("MESSAGE=stat=600 {owner}\n"),
+        ] {
+            assert!(journal.contains(&expected), "{expected:?} not in {journal}");
+        }
+        // The owner may write by its mode: only the mount refuses.
+        assert!(journal.contains("Read-only file system"), "{journal}");
+        for text in [&journal, &run.console] {
+            assert!(!text.contains("origin-secret-"), "{text}");
+        }
+    }
+
+    // The container and its spec are still in containerd's database.
+    let root: PathBuf = std::env::var("ORIGIN_TEST_CONTAINERD_ROOT")
+        .unwrap_or_else(|_| "/var/lib/containerd".to_string())
+        .into();
+    let mut found = Vec::new();
+    files_with(&root, marker.as_bytes(), &mut found);
+    assert!(!found.is_empty(), "the search does not see the spec");
+    for payload in [&b"origin-secret-env-5d1e"[..], b"origin-secret-file-9b42"] {
+        let mut found = Vec::new();
+        files_with(&root, payload, &mut found);
+        assert!(found.is_empty(), "a payload is on disk: {found:?}");
+    }
+
+    // A command that is not there fails the start, as without the launcher.
+    config.command = Some(vec!["no-such-command".into()]);
+    config.args = None;
+    let error = match try_run(&config, &image, &paths, dir.path()) {
+        Ok(run) => panic!("it ran: {}", run.console),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("cannot execute \"no-such-command\""),
+        "{error}"
+    );
 }

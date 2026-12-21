@@ -31,9 +31,10 @@ jobs:
       - name: Rust
         run: rustup toolchain install
 
-      # containerd-client compiles containerd's protobuf files.
-      - name: protoc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      # containerd-client compiles containerd's protobuf files; ring compiles C
+      # for the static musl build.
+      - name: protoc and the musl C compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler musl-tools
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -73,11 +74,15 @@ jobs:
           sudo cat /run/origin-test/containerd.log
           exit 1
 
+      # Built for musl: the test binds the supervisor's binary into a
+      # container as the launcher, which must be static.
       - name: Run the container through containerd
         run: |
           sudo env "PATH=/usr/local/bin:$PATH" "HOME=$HOME" \
             ORIGIN_TEST_CONTAINERD_SOCKET=/run/origin-test/containerd.sock \
-            "$(command -v cargo)" test --locked --test containerd -- --ignored --nocapture
+            ORIGIN_TEST_CONTAINERD_ROOT=/var/lib/origin-test-containerd \
+            "$(command -v cargo)" test --locked --target x86_64-unknown-linux-musl \
+            --test containerd -- --ignored --nocapture
 
       - name: containerd's log
         if: failure()
@@ -97,9 +102,10 @@ jobs:
       - name: Rust
         run: rustup toolchain install
 
-      # containerd-client compiles containerd's protobuf files.
-      - name: protoc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      # containerd-client compiles containerd's protobuf files; ring compiles C
+      # for the static musl build.
+      - name: protoc and the musl C compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler musl-tools
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

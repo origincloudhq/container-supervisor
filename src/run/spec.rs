@@ -83,12 +83,16 @@ pub fn process_args(
 
 /// The image's environment with the block's `env` merged over it, then
 /// `PATH`, `HOSTNAME` and `HOME` when nothing sets them, as Docker does.
+///
+/// A secret value is never part of it: the spec is saved on disk. Its name is
+/// left out, the image's variable of that name included, and the launcher
+/// ([`crate::launch`]) sets it.
 pub fn merge_env(
     image_env: &[String],
     block_env: &BTreeMap<String, EnvValue>,
     hostname: &str,
     home: &str,
-) -> Result<Vec<String>, SpecError> {
+) -> Vec<String> {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut set = |name: &str, value: &str| match env.iter_mut().find(|(n, _)| n == name) {
         Some(entry) => entry.1 = value.to_string(),
@@ -99,16 +103,11 @@ pub fn merge_env(
         set(name, value);
     }
     for (name, value) in block_env {
-        match value {
-            EnvValue::Plain(value) => set(name, value),
-            // The block is refused before it gets here; never run without it.
-            EnvValue::Secret(_) => {
-                return Err(SpecError(format!(
-                    "env.{name} is a secret, not supported yet"
-                )));
-            }
+        if let EnvValue::Plain(value) = value {
+            set(name, value);
         }
     }
+    env.retain(|(name, _)| !matches!(block_env.get(name), Some(EnvValue::Secret(_))));
     let has = |env: &[(String, String)], name: &str| env.iter().any(|(n, _)| n == name);
     if !has(&env, "PATH") {
         let (name, value) = DEFAULT_PATH.split_once('=').expect("a name and a value");
@@ -120,10 +119,9 @@ pub fn merge_env(
     if !has(&env, "HOME") {
         env.push(("HOME".to_string(), home.to_string()));
     }
-    Ok(env
-        .into_iter()
+    env.into_iter()
         .map(|(name, value)| format!("{name}={value}"))
-        .collect())
+        .collect()
 }
 
 pub struct SpecInput<'a> {
@@ -297,8 +295,7 @@ mod tests {
             &block,
             "host",
             "/root",
-        )
-        .unwrap();
+        );
         assert_eq!(
             env,
             [
@@ -320,16 +317,16 @@ mod tests {
             &BTreeMap::new(),
             "host",
             "/root",
-        )
-        .unwrap();
+        );
         assert_eq!(env, ["PATH=/bin", "HOME=/h", "HOSTNAME=x"]);
     }
 
     #[test]
-    fn a_secret_is_never_run_without_its_value() {
+    fn a_secret_is_not_in_the_environment_and_neither_is_the_image_value() {
         let mut block = BTreeMap::new();
-        block.insert("S".to_string(), EnvValue::Secret(SecretRef::new("s")));
-        assert!(merge_env(&[], &block, "h", "/").is_err());
+        block.insert("S".to_string(), EnvValue::Secret(SecretRef::new("ref")));
+        let env = merge_env(&strings(&["S=image", "PATH=/bin"]), &block, "h", "/");
+        assert_eq!(env, ["PATH=/bin", "HOSTNAME=h", "HOME=/"]);
     }
 
     fn spec(binds: Vec<Bind>) -> Value {

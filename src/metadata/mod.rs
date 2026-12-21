@@ -12,6 +12,7 @@
 
 pub mod http;
 
+use std::fmt;
 use std::time::Duration;
 
 use crate::backoff::Backoff;
@@ -21,6 +22,7 @@ use http::{Method, Request, Transport};
 
 const TOKEN_PATH: &str = "/latest/api/token";
 const CONFIG_PATH: &str = "/origin/v1/image-config";
+const SERVICE_ACCOUNT_TOKEN_PATH: &str = "/latest/meta-data/service-account/token";
 const TOKEN_TTL_HEADER: &str = "X-Origincloud-Metadata-Token-TTL-Seconds";
 const TOKEN_HEADER: &str = "X-Origincloud-Metadata-Token";
 /// The longest TTL the service grants.
@@ -156,24 +158,7 @@ impl<'a, T: Transport, C: Clock> MetadataClient<'a, T, C> {
     }
 
     fn new_token(&self) -> Result<String, Attempt> {
-        let request = Request {
-            method: Method::Put,
-            path: TOKEN_PATH,
-            headers: vec![(TOKEN_TTL_HEADER, TOKEN_TTL_SECONDS.to_string())],
-        };
-        let response = self
-            .transport
-            .send(&request)
-            .map_err(|_| Attempt::Failed(Failure::Unreachable))?;
-        if response.status != 200 {
-            return Err(Attempt::Failed(Failure::Status(response.status)));
-        }
-        let token = String::from_utf8(response.body)
-            .map(|body| body.trim().to_string())
-            .ok()
-            .filter(|token| !token.is_empty() && !token.contains(['\r', '\n']))
-            .ok_or(Attempt::Failed(Failure::BadAnswer))?;
-        Ok(token)
+        session_token(&self.transport).map_err(Attempt::Failed)
     }
 
     /// Records a failure and, once it has lasted past its grace period,
@@ -197,6 +182,113 @@ impl<'a, T: Transport, C: Clock> MetadataClient<'a, T, C> {
                 self.console.supervisor(&s.failure.describe(lasted));
             }
         }
+    }
+}
+
+/// A new session token.
+fn session_token<T: Transport + ?Sized>(transport: &T) -> Result<String, Failure> {
+    let request = Request {
+        method: Method::Put,
+        path: TOKEN_PATH,
+        headers: vec![(TOKEN_TTL_HEADER, TOKEN_TTL_SECONDS.to_string())],
+    };
+    let response = transport.send(&request).map_err(|_| Failure::Unreachable)?;
+    if response.status != 200 {
+        return Err(Failure::Status(response.status));
+    }
+    String::from_utf8(response.body)
+        .map(|body| body.trim().to_string())
+        .ok()
+        .filter(|token| !token.is_empty() && !token.contains(['\r', '\n']))
+        .ok_or(Failure::BadAnswer)
+}
+
+/// The access token of the service account the instance runs as. `Debug`
+/// does not print it, and it has no `Display`.
+pub struct AccessToken(String);
+
+impl AccessToken {
+    /// The token, for the `Authorization` header of a request.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessToken(<redacted>)")
+    }
+}
+
+/// Why there is no access token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenError {
+    /// The instance runs as no service account.
+    NoServiceAccount,
+    Unreachable,
+    Status(u16),
+    BadAnswer,
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenError::NoServiceAccount => f.write_str(
+                "this instance runs as no service account, so it cannot read secrets; \
+                 launch it with one that may",
+            ),
+            TokenError::Unreachable => f.write_str("the metadata service is not reachable"),
+            TokenError::Status(status) => write!(
+                f,
+                "the metadata service answers {status} for the service account token"
+            ),
+            TokenError::BadAnswer => {
+                f.write_str("the metadata service sent a service account token that cannot be used")
+            }
+        }
+    }
+}
+
+impl From<Failure> for TokenError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Unreachable => TokenError::Unreachable,
+            Failure::Status(status) => TokenError::Status(status),
+            Failure::BadAnswer => TokenError::BadAnswer,
+        }
+    }
+}
+
+/// The service account's current access token. It lives for minutes, so it
+/// is asked for when it is needed and not kept. A `401` is answered with a
+/// new session token, once.
+pub fn service_account_token<T: Transport + ?Sized>(
+    transport: &T,
+) -> Result<AccessToken, TokenError> {
+    let mut renewed = false;
+    loop {
+        let request = Request {
+            method: Method::Get,
+            path: SERVICE_ACCOUNT_TOKEN_PATH,
+            headers: vec![(TOKEN_HEADER, session_token(transport)?)],
+        };
+        let response = transport
+            .send(&request)
+            .map_err(|_| TokenError::Unreachable)?;
+        return match response.status {
+            200 => serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|answer| answer["access_token"].as_str().map(str::to_string))
+                .filter(|token| !token.is_empty() && !token.chars().any(char::is_control))
+                .map(AccessToken)
+                .ok_or(TokenError::BadAnswer),
+            401 if !renewed => {
+                renewed = true;
+                continue;
+            }
+            404 => Err(TokenError::NoServiceAccount),
+            status => Err(TokenError::Status(status)),
+        };
     }
 }
 

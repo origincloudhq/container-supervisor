@@ -20,9 +20,16 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 sha2 = "0.10"
 libc = "0.2.192"
 prost-types = "0.14.6"
+# HTTPS to the platform's APIs: rustls with ring, the server's certificate checked
+# against the CA certificates of the OS.
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 # The release binary (release/build.sh): small, and the same bytes for the same
 # source. Debug info and symbols are left out; codegen-units = 1 and LTO make
