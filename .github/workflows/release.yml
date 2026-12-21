@@ -63,9 +63,10 @@ jobs:
       - name: Rust
         run: rustup toolchain install
 
-      # containerd-client compiles containerd's protobuf files.
-      - name: protoc
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      # containerd-client compiles containerd's protobuf files; ring compiles C
+      # for the static musl build.
+      - name: protoc and the musl C compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler musl-tools
 
       # Two builds of this commit, the second from another path, must be
       # byte-identical, or nothing is released.

@@ -15,8 +15,13 @@
 #   - SOURCE_DATE_EPOCH is the last commit's time unless the caller sets it.
 #
 # The target is x86_64-unknown-linux-musl: a static binary, which runs on the
-# container OS (Debian 13) without depending on its libc. TARGET overrides it,
-# for a build on a host without that target installed.
+# container OS (Debian 13) without depending on its libc, and inside any
+# container as the launcher of secret env values. TARGET overrides it, for a
+# build on a host without that target installed.
+#
+# ring, the TLS library's cryptography, compiles C and assembly: the build
+# needs musl-gcc (Debian: musl-tools). The bytes depend on that compiler's
+# version; releases are built with the one of the release workflow's runner.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +52,9 @@ flags=(
 # depend on the caller.
 RUSTFLAGS="${flags[*]}"
 export RUSTFLAGS
+# The same remapping for the C that ring compiles.
+CFLAGS="-ffile-prefix-map=${ROOT}=/build -ffile-prefix-map=${cargo_home}=/cargo"
+export CFLAGS
 
 cd "${ROOT}"
 cargo build --locked --release --target-dir target --target "${TARGET}" --bin "${BIN}"

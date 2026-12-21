@@ -231,7 +231,10 @@ fn parse_env(config: &Obj) -> Result<BTreeMap<String, EnvValue>, Refusal> {
             Value::Object(_) => {
                 let secret = Obj::new(&path, value)?;
                 secret.only(&["secret"])?;
-                EnvValue::Secret(SecretRef::new(secret.required_str("secret")?))
+                EnvValue::Secret(secret_version(
+                    &secret.child("secret"),
+                    secret.required_str("secret")?,
+                )?)
             }
             _ => return Err(invalid(path, "must be a string or {\"secret\": …}")),
         };
@@ -261,7 +264,9 @@ fn parse_files(config: &Obj, defaults: Defaults) -> Result<Vec<File>, Refusal> {
             file.optional_str("object")?,
         ) {
             (Some(content), None, None) => FileSource::Content(content.to_string()),
-            (None, Some(secret), None) => FileSource::Secret(SecretRef::new(secret)),
+            (None, Some(secret), None) => {
+                FileSource::Secret(secret_version(&file.child("secret"), secret)?)
+            }
             (None, None, Some(object)) => FileSource::Object(object.to_string()),
             _ => {
                 return Err(invalid(
@@ -273,6 +278,20 @@ fn parse_files(config: &Obj, defaults: Defaults) -> Result<Vec<File>, Refusal> {
         files.push(File { path, mode, source });
     }
     Ok(files)
+}
+
+/// A `secret` of `env` or `files`: nothing but a secret version's full name
+/// is ever asked for.
+fn secret_version(field: &str, value: &str) -> Result<SecretRef, Refusal> {
+    let reference = SecretRef::new(value);
+    match reference.version_path() {
+        Some(_) => Ok(reference),
+        None => Err(invalid(
+            field,
+            "is not a secret version's full name, //secretmanager.origincloudapis.eu/\
+             projects/{project}/regions/{region}/secrets/{secret}/versions/{version}",
+        )),
+    }
 }
 
 fn parse_volume_mounts(config: &Obj) -> Result<Vec<VolumeMount>, Refusal> {
@@ -746,24 +765,31 @@ mod tests {
         ));
     }
 
+    const SECRET: &str =
+        "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/hunter2/versions/1";
+
     #[test]
-    fn secrets_parse_but_are_refused_until_they_are_supported() {
-        let secret = "projects/p/secrets/s/versions/1";
+    fn secrets_are_parsed_and_supported() {
+        let latest = SECRET.replace("versions/1", "versions/latest");
+        let parsed = parse(json!({
+            "image": "nginx",
+            "env": { "TOKEN": { "secret": SECRET } },
+            "files": [{ "path": "/k", "secret": latest }],
+        }))
+        .unwrap()
+        .container;
+        assert_eq!(parsed.first_unsupported_field(), None);
+    }
+
+    #[test]
+    fn objects_and_registry_credentials_parse_but_are_refused() {
         let cases = [
-            (
-                json!({ "image": "nginx", "env": { "TOKEN": { "secret": secret } } }),
-                "env.TOKEN",
-            ),
-            (
-                json!({ "image": "nginx", "files": [{ "path": "/k", "secret": secret }] }),
-                "files[0]",
-            ),
             (
                 json!({ "image": "nginx", "files": [{ "path": "/k", "object": "o" }] }),
                 "files[0]",
             ),
             (
-                json!({ "image": "nginx", "registryCredentials": secret }),
+                json!({ "image": "nginx", "registryCredentials": SECRET }),
                 "registryCredentials",
             ),
         ];
@@ -774,13 +800,47 @@ mod tests {
                 field: field.into(),
             }
             .to_string();
-            assert!(message.contains(field) && !message.contains(secret));
+            assert!(message.contains(field) && !message.contains(SECRET));
+        }
+    }
+
+    #[test]
+    fn only_a_secret_versions_full_name_is_a_secret() {
+        let bad = [
+            "s",
+            "projects/p/regions/r/secrets/s/versions/1",
+            "//secretmanager.example.com/projects/p/regions/r/secrets/s/versions/1",
+            "//secretmanager.origincloudapis.eu/projects/p/secrets/s/versions/1",
+            "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/s",
+            "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/s/versions/first",
+            "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/s/versions/",
+            "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/../versions/1",
+            "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/s?x/versions/1",
+            "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/s/versions/1/x",
+        ];
+        for reference in bad {
+            for (config, field) in [
+                (
+                    json!({ "image": "nginx", "env": { "T": { "secret": reference } } }),
+                    "config.env.T.secret",
+                ),
+                (
+                    json!({ "image": "nginx", "files": [{ "path": "/k", "secret": reference }] }),
+                    "config.files[0].secret",
+                ),
+            ] {
+                let refusal = parse(config).unwrap_err();
+                match &refusal {
+                    Refusal::Invalid { field: got, .. } => assert_eq!(got, field, "{reference}"),
+                    other => panic!("{reference}: {other:?}"),
+                }
+            }
         }
     }
 
     #[test]
     fn debug_and_messages_leave_secret_payloads_out() {
-        let secret = "projects/p/secrets/hunter2/versions/1";
+        let secret = SECRET;
         let config = parse(json!({
             "image": "nginx",
             "env": { "TOKEN": { "secret": secret } },

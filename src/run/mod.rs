@@ -7,7 +7,9 @@
 //! 1. removes the container, task and snapshot of an earlier start, so the
 //!    container's file system is made from the image every time and only the
 //!    volumes keep data (`docker run --rm`);
-//! 2. reads the image's config, and puts a snapshot on top of its layers;
+//! 2. reads the image's config, and puts a snapshot on top of its layers
+//!    (before all of this, the block's secrets are fetched: without one of
+//!    them there is no start);
 //! 3. works out the user, the command, the environment and the mounts, and
 //!    writes them as an OCI spec ([`spec`]);
 //! 4. creates the container and its task and starts it, reading its output
@@ -32,11 +34,16 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
+use std::time::Duration;
 
 use crate::clock::SystemClock;
 use crate::config::model::ContainerConfig;
 use crate::console::Console;
 use crate::image::PinnedImage;
+use crate::launch;
+use crate::secrets::{self, SecretFetcher, Secrets};
 use crate::supervise::Shutdown;
 use crate::volumes;
 use containerd::Containerd;
@@ -90,6 +97,9 @@ pub struct RunPaths {
     pub volumes: PathBuf,
     /// `/etc/resolv.conf` and `/etc/hosts`, which the container gets from the host.
     pub host_etc: PathBuf,
+    /// The supervisor's static binary, the launcher of a container with
+    /// secret `env` values.
+    pub launcher: PathBuf,
 }
 
 impl Default for RunPaths {
@@ -101,6 +111,8 @@ impl Default for RunPaths {
             probe: "/run/origin/probe".into(),
             volumes: volumes::MOUNT_DIR.into(),
             host_etc: "/etc".into(),
+            launcher: std::env::current_exe()
+                .unwrap_or_else(|_| "/usr/bin/origin-container-supervisor".into()),
         }
     }
 }
@@ -137,12 +149,46 @@ pub fn run_container(
     sink: Arc<dyn LineSink>,
     console: &Console,
     shutdown: &Shutdown,
+    fetcher: &Arc<SecretFetcher>,
 ) -> Result<u32, RunError> {
+    let secrets = fetch_secrets(config, fetcher, shutdown)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RunError::other)?;
-    runtime.block_on(run(config, image, paths, sink, console, shutdown))
+    runtime.block_on(run(config, image, paths, sink, console, shutdown, &secrets))
+}
+
+/// The block's secrets, fetched on a thread of their own, so that the OS
+/// shutting down does not have to wait for a service that does not answer.
+fn fetch_secrets(
+    config: &ContainerConfig,
+    fetcher: &Arc<SecretFetcher>,
+    shutdown: &Shutdown,
+) -> Result<Secrets, RunError> {
+    if !secrets::names_secrets(config) {
+        return Ok(Secrets::default());
+    }
+    let (sender, fetched) = channel();
+    let (config, fetcher) = (config.clone(), fetcher.clone());
+    thread::spawn(move || {
+        // Nobody listens after a shutdown.
+        let _ = sender.send(fetcher.fetch(&config));
+    });
+    loop {
+        if shutdown.requested() {
+            return Err(RunError::new(
+                "the OS is shutting down; the secrets are not waited for",
+            ));
+        }
+        match fetched.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result.map_err(RunError::other),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(RunError::new("fetching the secrets failed"));
+            }
+        }
+    }
 }
 
 async fn run(
@@ -152,6 +198,7 @@ async fn run(
     sink: Arc<dyn LineSink>,
     console: &Console,
     shutdown: &Shutdown,
+    secrets: &Secrets,
 ) -> Result<u32, RunError> {
     let containerd = Containerd::connect(&paths.socket).await?;
 
@@ -181,13 +228,17 @@ async fn run(
         .filter(|dir| !dir.is_empty())
         .or_else(|| Some(settings.working_dir.clone()).filter(|dir| !dir.is_empty()))
         .unwrap_or_else(|| "/".to_string());
-    let args =
+    let mut args =
         process_args(config, &settings.entrypoint, &settings.cmd).map_err(RunError::other)?;
-    let env = merge_env(&settings.env, &config.env, &hostname, &home).map_err(RunError::other)?;
+    let env = merge_env(&settings.env, &config.env, &hostname, &home);
+    let launched = !secrets.env.is_empty();
+    if launched {
+        args = launch::wrap(args);
+    }
 
     let mut binds = host_binds(config, paths)?;
     binds.extend(
-        files::prepare(&paths.files, &config.files)
+        files::prepare(&paths.files, &config.files, secrets, &user, &paths.launcher)
             .map_err(|error| RunError::new(format!("cannot write the block's files: {error}")))?,
     );
 
@@ -232,6 +283,9 @@ async fn run(
         reader.finish();
     }
     let code = exit?;
+    if launched && let Some(failure) = files::launcher_failure(&paths.files) {
+        return Err(RunError::new(failure));
+    }
     console.supervisor(&format!("the container exited with code {code}"));
     Ok(code)
 }
@@ -261,3 +315,6 @@ fn open_readers(
         ),
     ])
 }
+
+#[cfg(test)]
+mod tests;

@@ -18,6 +18,30 @@ impl SecretRef {
         SecretRef(reference.into())
     }
 
+    /// The secret version's name below the service,
+    /// `projects/{project}/regions/{region}/secrets/{secret}/versions/{version}`,
+    /// if the reference is a secret version's full name. Every id is a plain
+    /// path segment, so the name can be put in a URL's path as it is.
+    pub fn version_path(&self) -> Option<&str> {
+        let path = self.0.strip_prefix("//secretmanager.origincloudapis.eu/")?;
+        let id = |id: &str| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        let version =
+            |v: &str| v == "latest" || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+        match path.split('/').collect::<Vec<_>>()[..] {
+            ["projects", p, "regions", r, "secrets", s, "versions", v]
+                if id(p) && id(r) && id(s) && version(v) =>
+            {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
     /// The reference, for the one caller that resolves it.
     pub fn expose(&self) -> &str {
         &self.0
@@ -151,20 +175,14 @@ pub struct ImageConfig {
 
 impl ContainerConfig {
     /// The first field this version of the supervisor cannot honour yet:
-    /// secret `env` values, `secret`/`object` files and
-    /// `registryCredentials`. A block that uses one is refused, not run
+    /// `object` files and `registryCredentials`. A block that uses one is refused, not run
     /// with the field ignored.
     pub fn first_unsupported_field(&self) -> Option<String> {
         if self.registry_credentials.is_some() {
             return Some("registryCredentials".to_string());
         }
-        for (name, value) in &self.env {
-            if matches!(value, EnvValue::Secret(_)) {
-                return Some(format!("env.{name}"));
-            }
-        }
         for (i, file) in self.files.iter().enumerate() {
-            if !matches!(file.source, FileSource::Content(_)) {
+            if matches!(file.source, FileSource::Object(_)) {
                 return Some(format!("files[{i}]"));
             }
         }

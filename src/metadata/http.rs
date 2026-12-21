@@ -4,6 +4,7 @@
 //! makes two kinds of request, so a few dozen lines over `TcpStream` do
 //! instead of an HTTP stack in the image.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
@@ -19,17 +20,31 @@ pub enum Method {
     Put,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Request {
     pub method: Method,
     pub path: &'static str,
     pub headers: Vec<(&'static str, String)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+}
+
+/// Header values and bodies carry tokens and secrets: neither is printed.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| *name).collect();
+        write!(f, "{:?} {} {names:?}", self.method, self.path)
+    }
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (<{} bytes>)", self.status, self.body.len())
+    }
 }
 
 /// Sends one request and reads its answer.
