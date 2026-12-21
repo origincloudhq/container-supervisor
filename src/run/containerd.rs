@@ -8,9 +8,9 @@ use containerd_client::services::v1::snapshots::snapshots_client::SnapshotsClien
 use containerd_client::services::v1::snapshots::{PrepareSnapshotRequest, RemoveSnapshotRequest};
 use containerd_client::services::v1::{
     Container, CreateContainerRequest, CreateTaskRequest, DeleteContainerRequest,
-    DeleteTaskRequest, GetImageRequest, KillRequest, ReadContentRequest, StartRequest, WaitRequest,
-    container::Runtime, containers_client::ContainersClient, content_client::ContentClient,
-    images_client::ImagesClient, tasks_client::TasksClient,
+    DeleteTaskRequest, GetImageRequest, GetRequest, KillRequest, ReadContentRequest, StartRequest,
+    WaitRequest, container::Runtime, containers_client::ContainersClient,
+    content_client::ContentClient, images_client::ImagesClient, tasks_client::TasksClient,
 };
 use containerd_client::tonic::transport::Channel;
 use containerd_client::tonic::{Code, Request, Status};
@@ -28,6 +28,8 @@ const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec"
 /// An image's manifest and config are small; this is a bound, not a size.
 const MAX_BLOB: usize = 4 << 20;
 const SIGKILL: u32 = 9;
+/// `Status::STOPPED` of containerd's process status.
+const TASK_STOPPED: i32 = 3;
 
 pub struct Containerd {
     channel: Channel,
@@ -289,5 +291,47 @@ impl Containerd {
             .await
             .map_err(|error| status("delete the task", &error))?;
         Ok(exit)
+    }
+
+    /// Sends `signal` to the task's init process, or to every process of the
+    /// container. A task that is gone is not an error.
+    pub async fn signal_task(&self, id: &str, signal: u32, all: bool) -> Result<(), RunError> {
+        match TasksClient::new(self.channel.clone())
+            .kill(with_namespace!(
+                KillRequest {
+                    container_id: id.to_string(),
+                    exec_id: String::new(),
+                    signal,
+                    all,
+                },
+                NAMESPACE
+            ))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if absent(&error) => Ok(()),
+            Err(error) => Err(status("signal the task", &error)),
+        }
+    }
+
+    /// Whether the container's task exists and has not stopped.
+    pub async fn task_running(&self, id: &str) -> Result<bool, RunError> {
+        match TasksClient::new(self.channel.clone())
+            .get(with_namespace!(
+                GetRequest {
+                    container_id: id.to_string(),
+                    exec_id: String::new(),
+                },
+                NAMESPACE
+            ))
+            .await
+        {
+            Ok(response) => Ok(response
+                .into_inner()
+                .process
+                .is_some_and(|process| process.status != TASK_STOPPED)),
+            Err(error) if absent(&error) => Ok(false),
+            Err(error) => Err(status("look at the task", &error)),
+        }
     }
 }

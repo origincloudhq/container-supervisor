@@ -8,4 +8,5 @@ pub mod console;
 pub mod image;
 pub mod metadata;
 pub mod run;
+pub mod supervise;
 pub mod volumes;
