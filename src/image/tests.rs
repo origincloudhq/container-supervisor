@@ -194,7 +194,7 @@ fn a_failed_pull_writes_the_registry_error_and_backs_off() {
     run("acme/app:v1", &mut puller, &dir, &clock, &console);
     assert_eq!(
         *clock.sleeps.borrow(),
-        [Duration::from_secs(2), Duration::from_secs(4)]
+        [Duration::from_secs(1), Duration::from_secs(2)]
     );
     let text = console_text(&console);
     assert!(
@@ -208,7 +208,7 @@ fn a_failed_pull_writes_the_registry_error_and_backs_off() {
 fn the_backoff_is_capped() {
     let dir = scratch("cap");
     let (clock, console) = (FakeClock::default(), console());
-    let mut script: Vec<_> = (0..8).map(|_| Err(PullError::new("down"))).collect();
+    let mut script: Vec<_> = (0..10).map(|_| Err(PullError::new("down"))).collect();
     script.push(Ok(digest("ab")));
     let mut puller = FakePuller::new(script);
     run(
@@ -224,7 +224,7 @@ fn the_backoff_is_capped() {
         .iter()
         .map(Duration::as_secs)
         .collect();
-    assert_eq!(seconds, [2, 4, 8, 16, 32, 60, 60, 60]);
+    assert_eq!(seconds, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300]);
 }
 
 #[test]

@@ -13,6 +13,9 @@
 //! 4. creates the container and its task and starts it, reading its output
 //!    from FIFOs ([`output`]);
 //! 5. waits for it to exit and answers the exit code.
+//!
+//! What an exit means, and the stop when the OS shuts down, are the
+//! business of [`crate::supervise`].
 
 pub mod containerd;
 pub mod files;
@@ -21,6 +24,7 @@ pub mod image_config;
 pub mod output;
 pub mod seccomp;
 pub mod spec;
+pub mod stop;
 pub mod user;
 
 use std::env::consts;
@@ -29,9 +33,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::clock::SystemClock;
 use crate::config::model::ContainerConfig;
 use crate::console::Console;
 use crate::image::PinnedImage;
+use crate::supervise::Shutdown;
 use crate::volumes;
 use containerd::Containerd;
 use output::{LineSink, Reader, Stream, open_fifo};
@@ -130,12 +136,13 @@ pub fn run_container(
     paths: &RunPaths,
     sink: Arc<dyn LineSink>,
     console: &Console,
+    shutdown: &Shutdown,
 ) -> Result<u32, RunError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RunError::other)?;
-    runtime.block_on(run(config, image, paths, sink, console))
+    runtime.block_on(run(config, image, paths, sink, console, shutdown))
 }
 
 async fn run(
@@ -144,6 +151,7 @@ async fn run(
     paths: &RunPaths,
     sink: Arc<dyn LineSink>,
     console: &Console,
+    shutdown: &Shutdown,
 ) -> Result<u32, RunError> {
     let containerd = Containerd::connect(&paths.socket).await?;
 
@@ -205,7 +213,18 @@ async fn run(
         .start_task(CONTAINER_ID, mounts, &stdout_path, &stderr_path)
         .await;
     let exit = match started {
-        Ok(()) => containerd.wait_and_delete_task(CONTAINER_ID).await,
+        Ok(()) => {
+            if shutdown.requested() {
+                // The OS began shutting down while the container was being
+                // made, too early for the thread that got the signal to find
+                // its task: stop it from here, on a thread of its own.
+                let (socket, console) = (paths.socket.clone(), console.clone());
+                std::thread::spawn(move || {
+                    stop::stop_container(&socket, &SystemClock::new(), &console);
+                });
+            }
+            containerd.wait_and_delete_task(CONTAINER_ID).await
+        }
         Err(error) => Err(error),
     };
     // The task is gone: what is left in the FIFOs is all the output there is.

@@ -45,8 +45,14 @@ as Docker does, inline `files` are written to a tmpfs under `/run` and bound
 read-only, volumes are bound from `/var/lib/origin/volumes/<volume id>`, and
 the container's stdout and stderr go to journald (the stream is the
 `CONTAINER_STREAM` field) and to the serial console, prefixed with the stream.
-The service ends with the container's exit code; supervising it comes in a later
-change.
+It then keeps the container running as `restartPolicy` says: `ALWAYS` restarts it
+on any exit, `ON_FAILURE` on a non-zero one, each after a delay that doubles
+from one second to five minutes and starts over once the container has run for
+ten minutes (a start that fails, and a failed pull, use the same delays). With
+`NEVER`, or when `ON_FAILURE` sees exit code 0, it writes why to the console and
+powers the instance off with `poweroff`. On `SIGTERM`, the OS shutting down, the
+container gets `SIGTERM`, 30 seconds to stop, then `SIGKILL`, and the supervisor
+ends after it; the systemd unit's `TimeoutStopSec` must be longer than that.
 
 ## Build and test
 

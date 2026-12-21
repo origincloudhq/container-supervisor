@@ -18,18 +18,13 @@ pub mod containerd;
 pub mod record;
 pub mod reference;
 
-use std::fmt;
-use std::time::Duration;
-
 use crate::backoff::Backoff;
 use crate::clock::Clock;
 use crate::config::model::ImageRef;
 use crate::console::Console;
 use record::{DigestRecord, Recorded, is_digest};
 use reference::{Reference, Selector};
-
-const BACKOFF_START: Duration = Duration::from_secs(2);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+use std::fmt;
 
 /// Why a pull failed, in the words of the registry or of containerd.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +72,7 @@ pub fn ensure_image(
     console: &Console,
 ) -> PinnedImage {
     let requested = Reference::from_image_ref(image);
-    let mut backoff = Backoff::new(BACKOFF_START, BACKOFF_MAX);
+    let mut backoff = Backoff::standard();
     let mut retry = |what: &str, error: &dyn fmt::Display| {
         let delay = backoff.next_delay();
         console.supervisor(&format!(

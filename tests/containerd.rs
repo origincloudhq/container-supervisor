@@ -27,6 +27,7 @@ use origin_container_supervisor::image::record::DigestRecord;
 use origin_container_supervisor::image::{PinnedImage, ensure_image};
 use origin_container_supervisor::run::output::{Journal, JournalAndConsole};
 use origin_container_supervisor::run::{RunPaths, run_container};
+use origin_container_supervisor::supervise::Shutdown;
 
 fn socket() -> String {
     std::env::var("ORIGIN_TEST_CONTAINERD_SOCKET").unwrap_or_else(|_| SOCKET.to_string())
@@ -92,7 +93,8 @@ fn run(config: &ContainerConfig, image: &PinnedImage, paths: &RunPaths, dir: &Pa
         console.clone(),
     ));
 
-    let code = run_container(config, image, paths, sink, &console).expect("the container runs");
+    let code = run_container(config, image, paths, sink, &console, &Shutdown::new())
+        .expect("the container runs");
 
     let mut journal = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
