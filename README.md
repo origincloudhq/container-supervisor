@@ -26,8 +26,12 @@ and the image's SBOM points at this source, which anyone can build.
 
 ## Status
 
-The repository is set up; the daemon itself lands in later changes. For now the
-binary only answers `--version`.
+The daemon is being built in parts. It reads and understands its block from the
+metadata service and writes its messages to the serial console (`/dev/ttyS0`);
+refusals (a family that is not a container OS family, an unknown schema
+version, a field it does not support yet) are written there too, and it keeps
+running instead of exiting into a restart loop. Running the container lands in
+later changes.
 
 ## Build and test
 

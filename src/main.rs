@@ -1,9 +1,24 @@
 //! `origin-container-supervisor`: runs the one container of an Origin Cloud
 //! container OS instance.
 
+use std::fs::OpenOptions;
 use std::process::ExitCode;
+use std::thread;
+
+use origin_container_supervisor::clock::SystemClock;
+use origin_container_supervisor::config::{ImageConfig, Refusal, parse_image_config};
+use origin_container_supervisor::console::Console;
+use origin_container_supervisor::metadata::MetadataClient;
+use origin_container_supervisor::metadata::http::HttpTransport;
 
 const USAGE: &str = "Usage: origin-container-supervisor [--version]";
+
+/// The serial console.
+const CONSOLE_DEVICE: &str = "/dev/ttyS0";
+
+/// Bytes of container output the console buffers before it drops and marks
+/// the gap. At 115200 baud the port moves about 11 KiB a second.
+const CONSOLE_BUFFER: usize = 64 * 1024;
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
@@ -15,9 +30,67 @@ fn main() -> ExitCode {
             eprintln!("unknown argument: {other}\n{USAGE}");
             ExitCode::from(2)
         }
-        None => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
+        None => run(),
+    }
+}
+
+fn run() -> ExitCode {
+    let console = Console::new(CONSOLE_BUFFER);
+    let writer = console.clone();
+    match OpenOptions::new().write(true).open(CONSOLE_DEVICE) {
+        Ok(mut port) => {
+            thread::spawn(move || writer.pump(&mut port));
         }
+        Err(error) => {
+            // Without a console the messages still reach journald.
+            eprintln!("cannot open {CONSOLE_DEVICE}: {error}");
+            thread::spawn(move || writer.pump(&mut std::io::stderr()));
+        }
+    }
+    console.supervisor(&format!(
+        "origin-container-supervisor {} starting",
+        env!("CARGO_PKG_VERSION")
+    ));
+
+    let body = MetadataClient::new(
+        HttpTransport::metadata_service(),
+        SystemClock::new(),
+        &console,
+    )
+    .fetch_image_config();
+
+    match load(&body) {
+        Ok(config) => {
+            console.supervisor(&format!(
+                "image config for {}: image {}/{}, restart policy {}",
+                config.image_family,
+                config.container.image.registry,
+                config.container.image.repository,
+                config.container.restart_policy.as_str(),
+            ));
+            // Running the container is the next part.
+            park(&console)
+        }
+        Err(refusal) => {
+            console.supervisor(&refusal.to_string());
+            // Exiting would only restart the service into the same refusal.
+            park(&console)
+        }
+    }
+}
+
+fn load(body: &[u8]) -> Result<ImageConfig, Refusal> {
+    let config = parse_image_config(body)?;
+    if let Some(field) = config.container.first_unsupported_field() {
+        return Err(Refusal::Unsupported { field });
+    }
+    Ok(config)
+}
+
+/// Waits for the service to be stopped.
+fn park(console: &Console) -> ! {
+    loop {
+        thread::park();
+        let _ = console;
     }
 }
