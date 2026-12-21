@@ -10,6 +10,7 @@ use origin_container_supervisor::config::{ImageConfig, Refusal, parse_image_conf
 use origin_container_supervisor::console::Console;
 use origin_container_supervisor::metadata::MetadataClient;
 use origin_container_supervisor::metadata::http::HttpTransport;
+use origin_container_supervisor::volumes::{self, SystemHost};
 
 const USAGE: &str = "Usage: origin-container-supervisor [--version]";
 
@@ -68,6 +69,18 @@ fn run() -> ExitCode {
                 config.container.image.repository,
                 config.container.restart_policy.as_str(),
             ));
+            let clock = SystemClock::new();
+            if let Err(error) = volumes::prepare(
+                &config.container.volume_mounts,
+                &SystemHost,
+                &clock,
+                &console,
+            ) {
+                console.supervisor(&error.to_string());
+                // The container must not start without its volumes, and
+                // exiting would only restart the service into the same state.
+                park(&console)
+            }
             // Running the container is the next part.
             park(&console)
         }
