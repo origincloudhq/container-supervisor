@@ -126,7 +126,7 @@ compare it with the published `SHA256SUMS`:
 
 ```sh
 git checkout vX.Y.Z
-release/assemble.sh out   # needs the musl target: rustup installs it from rust-toolchain.toml
+release/assemble.sh out   # needs protoc, and the musl target (rustup installs it from rust-toolchain.toml)
 cat out/SHA256SUMS
 ```
 

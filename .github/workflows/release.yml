@@ -63,6 +63,10 @@ jobs:
       - name: Rust
         run: rustup toolchain install
 
+      # containerd-client compiles containerd's protobuf files.
+      - name: protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+
       # Two builds of this commit, the second from another path, must be
       # byte-identical, or nothing is released.
       - name: Check the build is reproducible
