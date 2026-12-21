@@ -33,7 +33,7 @@ metadata service and writes its messages to the serial console (`/dev/ttyS0`);
 it pulls the block's image through containerd's gRPC API, by digest, or
 by a tag resolved once per instance and recorded under `/var/lib/origin/`, and
 writes the digest that runs to the console; refusals (a family that is not a container OS family, an unknown schema
-version, a field it does not support yet) are written there too, and it keeps
+version) are written there too, and it keeps
 running instead of exiting into a restart loop. It then waits for each volume
 of `volumeMounts` (`/dev/disk/by-id/virtio-<volume id>`), gives a blank one an
 ext4 file system, mounts ext4 and XFS at `/var/lib/origin/volumes/<volume id>`
@@ -58,6 +58,36 @@ powers the instance off with `poweroff`. On `SIGTERM`, the OS shutting down, the
 container gets `SIGTERM`, 30 seconds to stop, then `SIGKILL`, and the supervisor
 ends after it; the systemd unit's `TimeoutStopSec` must be longer than that.
 
+## Private registries
+
+`registryCredentials` is a secret version's full name, as in
+[Secrets](#secrets); its payload is a Docker config JSON:
+
+```json
+{ "auths": { "registry.example.com": { "auth": "<base64 of user:password>" } } }
+```
+
+- An entry has `auth`, or `username` and `password`. An `identitytoken` is
+  refused.
+- `credHelpers` and `credsStore` are not supported; a config that has only
+  those is refused. `docker login` writes such a config when a credential
+  store is set up, so check that the entry has an `auth`.
+- Only the entry of the image's own registry is used, matched by host and
+  port. A key may have a scheme or a path, as Docker writes them
+  (`https://registry.example.com/v2/`); Docker Hub's may be `docker.io`,
+  `index.docker.io` or `https://index.docker.io/v1/`. Without an entry for the
+  registry the console says so and the image is pulled without credentials.
+
+The secret is read before every pull, retries included, so a corrected version
+takes effect without a reboot. containerd is given the credentials over its
+API for that pull only, when it asks for them for the registry's host, and
+they are not written to the disk. Basic authentication and a registry's token
+server both work. containerd's HTTP client itself keeps the `Authorization`
+header when the registry redirects to a subdomain or another port of its own
+host name; a redirect to any other host gets none. A secret that cannot be read, or is not such a config, stops
+the pull: the console names `registryCredentials` and why, and the pull is
+retried with the restart delays.
+
 ## Secrets
 
 An `env` value may be `{"secret": "<secret version>"}`, and a `files` entry may
@@ -69,7 +99,7 @@ request is made.
 
 At **every start** of the container, restarts included, the supervisor gets an
 access token of the instance's service account from the metadata service and
-reads each secret with `AccessSecretVersion`, over HTTPS from
+reads each secret of `env` and `files` with `AccessSecretVersion`, over HTTPS from
 `secretmanager.origincloudapis.eu` and from no other host, with the server's
 certificate checked against the OS's CA certificates. So `latest` picks up a
 new version at the next restart. The service account needs to be allowed to
@@ -156,11 +186,14 @@ pinned containerd and runs `tests/containerd.rs` against it, which runs real
 containers; the test is ignored by default because it needs root, containerd,
 runc and a registry. It is built for musl, since it binds the supervisor's
 binary into a container as the launcher, and it searches containerd's root
-directory for secret values that must not be there:
+directory for secret values that must not be there. It also pulls from a private
+registry it serves itself, with a certificate for `127.0.0.1` and `localhost`
+that must be among the OS's CA certificates:
 
 ```sh
 sudo ORIGIN_TEST_CONTAINERD_SOCKET=/run/containerd/containerd.sock \
   ORIGIN_TEST_CONTAINERD_ROOT=/var/lib/containerd \
+  ORIGIN_TEST_REGISTRY_CERT=registry.crt ORIGIN_TEST_REGISTRY_KEY=registry.key \
   "$(command -v cargo)" test --target x86_64-unknown-linux-musl \
   --test containerd -- --ignored
 ```

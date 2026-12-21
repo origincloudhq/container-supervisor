@@ -13,6 +13,12 @@
 //! launcher, so it must be static: run with
 //! `--target x86_64-unknown-linux-musl`. It also searches containerd's root
 //! directory, `ORIGIN_TEST_CONTAINERD_ROOT` or `/var/lib/containerd`.
+//!
+//! The private registry is the test's own ([`registry`]), with a certificate
+//! containerd trusts.
+
+#[path = "support/registry.rs"]
+mod registry;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -33,14 +39,19 @@ use origin_container_supervisor::config::model::{
 use origin_container_supervisor::console::Console;
 use origin_container_supervisor::https::{Download, DownloadError, Https, HttpsError};
 use origin_container_supervisor::image::containerd::{ContainerdPuller, SOCKET};
+use origin_container_supervisor::image::credentials::{
+    BlockCredentials, Credential, CredentialSource, Lookup,
+};
 use origin_container_supervisor::image::record::DigestRecord;
-use origin_container_supervisor::image::{PinnedImage, ensure_image};
+use origin_container_supervisor::image::reference::{Reference, Selector};
+use origin_container_supervisor::image::{ImagePuller, PinnedImage, ensure_image};
 use origin_container_supervisor::metadata::http::{Method, Request, Response, Transport};
 use origin_container_supervisor::objects::ObjectFetcher;
 use origin_container_supervisor::run::output::{Journal, JournalAndConsole};
 use origin_container_supervisor::run::{RunError, RunPaths, Sources, run_container};
 use origin_container_supervisor::secrets::SecretFetcher;
 use origin_container_supervisor::supervise::Shutdown;
+use registry::{BlobStore, Login, PASSWORD, Registry, USER};
 use sha2::{Digest, Sha256};
 
 fn socket() -> String {
@@ -197,6 +208,10 @@ fn pull(image: &ImageRef, state: &Path, console: &Console) -> PinnedImage {
     ensure_image(
         image,
         &mut puller,
+        &BlockCredentials {
+            fetcher: &stub_sources().secrets,
+            reference: None,
+        },
         &DigestRecord::new(state),
         &SystemClock::new(),
         console,
@@ -574,4 +589,161 @@ fn runs_the_container_with_an_object_file() {
         error,
         "files[0].object: cannot fetch the object: S3 answers 404 NoSuchKey"
     );
+}
+
+/// Secret Manager with a Docker config for `host`, a new one at each access:
+/// the passwords in order, the last one from then on.
+struct DockerConfigs {
+    host: String,
+    passwords: Mutex<Vec<&'static str>>,
+}
+
+impl Https for DockerConfigs {
+    fn get(&self, _: &str, _: &[(&str, &str)], _: u64) -> Result<Response, HttpsError> {
+        let mut passwords = self.passwords.lock().unwrap();
+        let password = if passwords.len() > 1 {
+            passwords.remove(0)
+        } else {
+            passwords[0]
+        };
+        let auth = STANDARD.encode(format!("{USER}:{password}"));
+        let config = format!(r#"{{"auths":{{"{}":{{"auth":"{auth}"}}}}}}"#, self.host);
+        let body = format!(r#"{{"payload":{{"data":"{}"}}}}"#, STANDARD.encode(config));
+        Ok(Response {
+            status: 200,
+            body: body.into_bytes(),
+        })
+    }
+}
+
+fn private_image(registry: &Registry, repository: &str) -> ImageRef {
+    ImageRef {
+        registry: registry.host.clone(),
+        repository: repository.to_string(),
+        tag: Some("v1".to_string()),
+        digest: None,
+    }
+}
+
+fn pull_private(
+    registry: &Registry,
+    repository: &str,
+    credential: Option<&Credential>,
+) -> Result<String, String> {
+    let reference = Reference {
+        registry: registry.host.clone(),
+        repository: repository.to_string(),
+        selector: Selector::Tag("v1".to_string()),
+    };
+    ContainerdPuller::new(socket())
+        .expect("a runtime")
+        .pull(&reference, credential)
+        .map_err(|error| error.to_string())
+}
+
+fn assert_no_credentials(text: &str) {
+    let basic = STANDARD.encode(format!("{USER}:{PASSWORD}"));
+    assert!(!text.contains(PASSWORD) && !text.contains(&basic), "{text}");
+}
+
+#[test]
+#[ignore = "needs root, containerd and a certificate it trusts"]
+fn pulls_from_a_private_registry_without_keeping_the_credentials() {
+    // Not while another test changes what is below containerd's root.
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let right = Credential::new(USER, PASSWORD);
+    let wrong = Credential::new(USER, "not-the-password");
+    // Images containerd does not have from an earlier run, so that it fetches
+    // their blobs.
+    let unique = std::process::id();
+
+    for (login, name) in [(Login::Basic, "basic"), (Login::TokenServer, "token")] {
+        let registry = Registry::start(login, BlobStore::Open);
+        let repository = format!("team/{name}-{unique}");
+        for credential in [None, Some(&wrong)] {
+            let error = pull_private(&registry, &repository, credential)
+                .expect_err("the registry requires a login");
+            assert!(error.contains("containerd could not pull"), "{error}");
+            assert_no_credentials(&error);
+        }
+        assert_eq!(
+            pull_private(&registry, &repository, Some(&right)).unwrap(),
+            registry.digest(&repository),
+            "{name}"
+        );
+        // The blobs came from the other host, which was sent nothing.
+        let blobs = registry.blob_requests.lock().unwrap();
+        assert!(!blobs.is_empty(), "{name}: no redirect was followed");
+        assert!(
+            blobs.iter().all(|seen| seen.authorization.is_none()),
+            "{blobs:?}"
+        );
+    }
+
+    // Nor when that host asks: containerd then asks for its credentials.
+    let registry = Registry::start(Login::Basic, BlobStore::AsksForLogin);
+    let error = pull_private(&registry, &format!("team/asked-{unique}"), Some(&right))
+        .expect_err("the blob store gives nothing");
+    assert_no_credentials(&error);
+    let blobs = registry.blob_requests.lock().unwrap().clone();
+    assert!(!blobs.is_empty(), "no redirect was followed: {error}");
+    assert!(
+        blobs.iter().all(|seen| seen.authorization.is_none()),
+        "{blobs:?}"
+    );
+
+    // As the supervisor does it: the tag is pinned, and a secret that is
+    // corrected takes effect at the next retry.
+    let registry = Registry::start(Login::Basic, BlobStore::Open);
+    let secrets = DockerConfigs {
+        host: registry.host.clone(),
+        passwords: Mutex::new(vec!["not-the-password", PASSWORD]),
+    };
+    let fetcher = SecretFetcher::new(Box::new(Stub), Arc::new(secrets));
+    let reference = secret("registry");
+    let credentials = BlockCredentials {
+        fetcher: &fetcher,
+        reference: Some(&reference),
+    };
+    let console = Console::new(1 << 20);
+    let supervised = format!("team/supervised-{unique}");
+    let pinned = ensure_image(
+        &private_image(&registry, &supervised),
+        &mut ContainerdPuller::new(socket()).expect("a runtime"),
+        &credentials,
+        &DigestRecord::new(dir.path().join("state")),
+        &SystemClock::new(),
+        &console,
+    );
+    assert_eq!(
+        pinned.pinned.digest(),
+        Some(registry.digest(&supervised).as_str())
+    );
+    let mut written = Vec::new();
+    console.drain_into(&mut written).unwrap();
+    let written = String::from_utf8(written).unwrap();
+    assert!(written.contains("trying again"), "{written}");
+    assert_no_credentials(&written);
+    assert!(matches!(
+        credentials.lookup(&registry.host),
+        Ok(Lookup::Found(_))
+    ));
+
+    // Neither the password nor its basic form is below containerd's root,
+    // where the images' names are.
+    let root: PathBuf = std::env::var("ORIGIN_TEST_CONTAINERD_ROOT")
+        .unwrap_or_else(|_| "/var/lib/containerd".to_string())
+        .into();
+    let mut found = Vec::new();
+    files_with(&root, supervised.as_bytes(), &mut found);
+    assert!(!found.is_empty(), "the search does not see the image");
+    let basic = STANDARD.encode(format!("{USER}:{PASSWORD}"));
+    for needle in [PASSWORD, &basic] {
+        let mut found = Vec::new();
+        files_with(&root, needle.as_bytes(), &mut found);
+        assert!(found.is_empty(), "the credentials are on disk: {found:?}");
+    }
 }

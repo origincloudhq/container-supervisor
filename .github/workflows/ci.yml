@@ -62,6 +62,13 @@ jobs:
           sudo tar -xzf containerd.tar.gz -C /usr/local
           command -v runc || sudo apt-get install -y --no-install-recommends runc
           sudo mkdir -p /run/origin-test
+          # The certificate of the test's private registry, trusted before
+          # containerd reads the CA certificates.
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+            -subj /CN=origin-test-registry -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' \
+            -keyout "$RUNNER_TEMP/registry.key" -out "$RUNNER_TEMP/registry.crt"
+          sudo cp "$RUNNER_TEMP/registry.crt" /usr/local/share/ca-certificates/origin-test-registry.crt
+          sudo update-ca-certificates
           sudo sh -c 'nohup /usr/local/bin/containerd \
             --address /run/origin-test/containerd.sock \
             --root /var/lib/origin-test-containerd \
@@ -81,8 +88,17 @@ jobs:
           sudo env "PATH=/usr/local/bin:$PATH" "HOME=$HOME" \
             ORIGIN_TEST_CONTAINERD_SOCKET=/run/origin-test/containerd.sock \
             ORIGIN_TEST_CONTAINERD_ROOT=/var/lib/origin-test-containerd \
+            ORIGIN_TEST_REGISTRY_CERT="$RUNNER_TEMP/registry.crt" \
+            ORIGIN_TEST_REGISTRY_KEY="$RUNNER_TEMP/registry.key" \
             "$(command -v cargo)" test --locked --target x86_64-unknown-linux-musl \
             --test containerd -- --ignored --nocapture
+
+      # The registry's password, which the test uses, is in no line it logged.
+      - name: No credentials in containerd's log
+        run: |
+          sudo test -s /run/origin-test/containerd.log
+          ! sudo grep -F -e origin-registry-password -e "$(printf 'alice:origin-registry-password-7f3a' | base64)" \
+            /run/origin-test/containerd.log
 
       - name: containerd's log
         if: failure()
