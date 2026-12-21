@@ -14,7 +14,9 @@ use containerd_client::services::v1::transfer_client::TransferClient;
 use containerd_client::services::v1::{GetImageRequest, TransferOptions, TransferRequest};
 use containerd_client::tonic::{Request, Status};
 use containerd_client::types::Platform;
-use containerd_client::types::transfer::{ImageStore, OciRegistry, RegistryResolver};
+use containerd_client::types::transfer::{
+    ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration,
+};
 use containerd_client::{connect, to_any, with_namespace};
 use tokio::runtime::Runtime;
 
@@ -25,6 +27,8 @@ use crate::image::reference::Reference;
 pub const SOCKET: &str = "/run/containerd/containerd.sock";
 /// The containerd namespace everything of the supervisor lives in.
 pub const NAMESPACE: &str = "origin";
+/// The snapshotter the images are unpacked with, and the containers run on.
+pub const SNAPSHOTTER: &str = "overlayfs";
 
 pub struct ContainerdPuller {
     runtime: Runtime,
@@ -63,7 +67,12 @@ impl ContainerdPuller {
         };
         let destination = ImageStore {
             name: name.clone(),
-            platforms: vec![platform],
+            platforms: vec![platform.clone()],
+            // Unpacked now, so that a start only has to put a snapshot on it.
+            unpacks: vec![UnpackConfiguration {
+                platform: Some(platform),
+                snapshotter: SNAPSHOTTER.to_string(),
+            }],
             ..Default::default()
         };
         let request = TransferRequest {
@@ -117,7 +126,7 @@ fn host_platform() -> Platform {
     }
 }
 
-fn oci_architecture(arch: &str) -> &str {
+pub fn oci_architecture(arch: &str) -> &str {
     match arch {
         "x86_64" => "amd64",
         "aarch64" => "arm64",

@@ -3,6 +3,7 @@
 
 use std::fs::OpenOptions;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 
 use origin_container_supervisor::clock::SystemClock;
@@ -13,12 +14,17 @@ use origin_container_supervisor::image::ensure_image;
 use origin_container_supervisor::image::record::{DigestRecord, STATE_DIR};
 use origin_container_supervisor::metadata::MetadataClient;
 use origin_container_supervisor::metadata::http::HttpTransport;
+use origin_container_supervisor::run::output::{JOURNAL_SOCKET, Journal, JournalAndConsole};
+use origin_container_supervisor::run::{RunPaths, run_container};
 use origin_container_supervisor::volumes::{self, SystemHost};
 
 const USAGE: &str = "Usage: origin-container-supervisor [--version]";
 
 /// The serial console.
 const CONSOLE_DEVICE: &str = "/dev/ttyS0";
+
+/// What journald shows as the program of the container's lines.
+const JOURNAL_IDENTIFIER: &str = "origin-container";
 
 /// Bytes of container output the console buffers before it drops and marks
 /// the gap. At 115200 baud the port moves about 11 KiB a second.
@@ -41,16 +47,14 @@ fn main() -> ExitCode {
 fn run() -> ExitCode {
     let console = Console::new(CONSOLE_BUFFER);
     let writer = console.clone();
-    match OpenOptions::new().write(true).open(CONSOLE_DEVICE) {
-        Ok(mut port) => {
-            thread::spawn(move || writer.pump(&mut port));
-        }
+    let pump = match OpenOptions::new().write(true).open(CONSOLE_DEVICE) {
+        Ok(mut port) => thread::spawn(move || writer.pump(&mut port)),
         Err(error) => {
             // Without a console the messages still reach journald.
             eprintln!("cannot open {CONSOLE_DEVICE}: {error}");
-            thread::spawn(move || writer.pump(&mut std::io::stderr()));
+            thread::spawn(move || writer.pump(&mut std::io::stderr()))
         }
-    }
+    };
     console.supervisor(&format!(
         "origin-container-supervisor {} starting",
         env!("CARGO_PKG_VERSION")
@@ -92,15 +96,41 @@ fn run() -> ExitCode {
                 }
             };
             // Does not return before the image is in the content store.
-            let _image = ensure_image(
+            let image = ensure_image(
                 &config.container.image,
                 &mut puller,
                 &DigestRecord::new(STATE_DIR),
                 &clock,
                 &console,
             );
-            // Running the container is the next part.
-            park(&console)
+            let journal = match Journal::new(JOURNAL_SOCKET, JOURNAL_IDENTIFIER) {
+                Ok(journal) => journal,
+                Err(error) => {
+                    console.supervisor(&format!("cannot make a journald socket: {error}"));
+                    park(&console)
+                }
+            };
+            let sink = Arc::new(JournalAndConsole::new(journal, console.clone()));
+            match run_container(
+                &config.container,
+                &image,
+                &RunPaths::default(),
+                sink,
+                &console,
+            ) {
+                Ok(code) => {
+                    // What the container said last must reach the port before
+                    // the process ends. The supervision part decides what an
+                    // exit means; until then the service ends with the code.
+                    console.close();
+                    let _ = pump.join();
+                    ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX))
+                }
+                Err(error) => {
+                    console.supervisor(&format!("cannot run the container: {error}"));
+                    park(&console)
+                }
+            }
         }
         Err(refusal) => {
             console.supervisor(&refusal.to_string());

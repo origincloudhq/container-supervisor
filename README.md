@@ -35,8 +35,18 @@ version, a field it does not support yet) are written there too, and it keeps
 running instead of exiting into a restart loop. It then waits for each volume
 of `volumeMounts` (`/dev/disk/by-id/virtio-<volume id>`), gives a blank one an
 ext4 file system, mounts ext4 and XFS at `/var/lib/origin/volumes/<volume id>`
-and refuses a device with any other signature, which it never formats. Running
-the container lands in later changes.
+and refuses a device with any other signature, which it never formats. It then
+runs the container through containerd's gRPC API (namespace `origin`, runc,
+the pulled digest, a snapshot made afresh for each start): on the host's
+network, in its own PID, mount, IPC and UTS namespaces, with containerd's
+default capabilities and Docker's default seccomp profile, never privileged.
+`command`/`args`, `env`, `workingDir` and `user` replace or extend the image's
+as Docker does, inline `files` are written to a tmpfs under `/run` and bound
+read-only, volumes are bound from `/var/lib/origin/volumes/<volume id>`, and
+the container's stdout and stderr go to journald (the stream is the
+`CONTAINER_STREAM` field) and to the serial console, prefixed with the stream.
+The service ends with the container's exit code; supervising it comes in a later
+change.
 
 ## Build and test
 
@@ -52,7 +62,15 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-CI runs the last three on every pull request and on `main`.
+CI runs the last three on every pull request and on `main`. It also starts a
+pinned containerd and runs `tests/containerd.rs` against it, which runs real
+containers; the test is ignored by default because it needs root, containerd,
+runc and a registry:
+
+```sh
+sudo ORIGIN_TEST_CONTAINERD_SOCKET=/run/containerd/containerd.sock \
+  "$(command -v cargo)" test --test containerd -- --ignored
+```
 
 ## Security
 

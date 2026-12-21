@@ -31,7 +31,7 @@ pub use system::SystemHost;
 /// Where the volumes' disks appear.
 const DEVICE_DIR: &str = "/dev/disk/by-id";
 /// Where the supervisor mounts them.
-const MOUNT_DIR: &str = "/var/lib/origin/volumes";
+pub const MOUNT_DIR: &str = "/var/lib/origin/volumes";
 /// `mount -o` for every volume.
 pub const MOUNT_OPTIONS: &str = "nodev,nosuid";
 
