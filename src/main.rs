@@ -8,6 +8,9 @@ use std::thread;
 use origin_container_supervisor::clock::SystemClock;
 use origin_container_supervisor::config::{ImageConfig, Refusal, parse_image_config};
 use origin_container_supervisor::console::Console;
+use origin_container_supervisor::image::containerd::{ContainerdPuller, SOCKET};
+use origin_container_supervisor::image::ensure_image;
+use origin_container_supervisor::image::record::{DigestRecord, STATE_DIR};
 use origin_container_supervisor::metadata::MetadataClient;
 use origin_container_supervisor::metadata::http::HttpTransport;
 use origin_container_supervisor::volumes::{self, SystemHost};
@@ -81,6 +84,21 @@ fn run() -> ExitCode {
                 // exiting would only restart the service into the same state.
                 park(&console)
             }
+            let mut puller = match ContainerdPuller::new(SOCKET) {
+                Ok(puller) => puller,
+                Err(error) => {
+                    console.supervisor(&format!("cannot start the image puller: {error}"));
+                    park(&console)
+                }
+            };
+            // Does not return before the image is in the content store.
+            let _image = ensure_image(
+                &config.container.image,
+                &mut puller,
+                &DigestRecord::new(STATE_DIR),
+                &clock,
+                &console,
+            );
             // Running the container is the next part.
             park(&console)
         }

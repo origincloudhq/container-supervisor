@@ -28,7 +28,9 @@ and the image's SBOM points at this source, which anyone can build.
 
 The daemon is being built in parts. It reads and understands its block from the
 metadata service and writes its messages to the serial console (`/dev/ttyS0`);
-refusals (a family that is not a container OS family, an unknown schema
+it pulls the block's image through containerd's gRPC API, by digest, or
+by a tag resolved once per instance and recorded under `/var/lib/origin/`, and
+writes the digest that runs to the console; refusals (a family that is not a container OS family, an unknown schema
 version, a field it does not support yet) are written there too, and it keeps
 running instead of exiting into a restart loop. It then waits for each volume
 of `volumeMounts` (`/dev/disk/by-id/virtio-<volume id>`), gives a blank one an
@@ -39,7 +41,9 @@ the container lands in later changes.
 ## Build and test
 
 You need the Rust toolchain in [`rust-toolchain.toml`](rust-toolchain.toml);
-`rustup` installs it on the first `cargo` call.
+`rustup` installs it on the first `cargo` call, and `protoc` (Debian:
+`protobuf-compiler`) must be on the `PATH`: the containerd client compiles
+containerd's protobuf files.
 
 ```sh
 cargo build --locked --release   # target/release/origin-container-supervisor
