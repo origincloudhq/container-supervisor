@@ -4,6 +4,7 @@
 //! makes two kinds of request, so a few dozen lines over `TcpStream` do
 //! instead of an HTTP stack in the image.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -23,7 +24,7 @@ pub enum Method {
 #[derive(Clone)]
 pub struct Request {
     pub method: Method,
-    pub path: &'static str,
+    pub path: Cow<'static, str>,
     pub headers: Vec<(&'static str, String)>,
 }
 
@@ -250,12 +251,12 @@ mod tests {
         let transport = HttpTransport::new(addr, Duration::from_secs(5));
         let put = Request {
             method: Method::Put,
-            path: "/latest/api/token",
+            path: "/latest/api/token".into(),
             headers: vec![("X-Origincloud-Metadata-Token-TTL-Seconds", "60".into())],
         };
         let get = Request {
             method: Method::Get,
-            path: "/origin/v1/image-config",
+            path: "/origin/v1/image-config".into(),
             headers: vec![("X-Origincloud-Metadata-Token", "tok".into())],
         };
         assert_eq!(transport.send(&put).unwrap().body, b"tok");
@@ -278,7 +279,7 @@ mod tests {
         let transport = HttpTransport::new(addr, Duration::from_secs(1));
         let get = Request {
             method: Method::Get,
-            path: "/",
+            path: "/".into(),
             headers: vec![],
         };
         assert!(transport.send(&get).is_err());

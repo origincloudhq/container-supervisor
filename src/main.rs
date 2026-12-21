@@ -17,8 +17,7 @@ use origin_container_supervisor::metadata::MetadataClient;
 use origin_container_supervisor::metadata::http::HttpTransport;
 use origin_container_supervisor::run::output::{JOURNAL_SOCKET, Journal, JournalAndConsole};
 use origin_container_supervisor::run::stop::stop_container;
-use origin_container_supervisor::run::{RunPaths, run_container};
-use origin_container_supervisor::secrets::SecretFetcher;
+use origin_container_supervisor::run::{RunPaths, Sources, run_container};
 use origin_container_supervisor::supervise::{Found, Shutdown, SystemPowerOff, signal, supervise};
 use origin_container_supervisor::volumes::{self, SystemHost};
 
@@ -128,7 +127,7 @@ fn run() -> ExitCode {
             };
             let sink = Arc::new(JournalAndConsole::new(journal, console.clone()));
             let paths = RunPaths::default();
-            let secrets = Arc::new(SecretFetcher::platform());
+            let sources = Arc::new(Sources::platform());
             supervise(
                 config.container.restart_policy,
                 || {
@@ -139,7 +138,7 @@ fn run() -> ExitCode {
                         sink.clone(),
                         &console,
                         &shutdown,
-                        &secrets,
+                        &sources,
                     )
                 },
                 &clock,

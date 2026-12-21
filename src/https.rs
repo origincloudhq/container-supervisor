@@ -7,6 +7,7 @@
 //! No proxy from the environment is used.
 
 use std::fmt;
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +47,20 @@ fn describe(error: ureq::Error) -> HttpsError {
     }
 }
 
+/// Why a download did not give its whole body.
+#[derive(Debug)]
+pub enum DownloadError {
+    /// No answer, or an answer that ended early.
+    Https(HttpsError),
+    /// The body is larger than the caller allows.
+    TooLarge,
+    /// The body could not be written where the caller wants it.
+    Write(io::Error),
+}
+
+/// How much of the body of an answer that is not `200` a download reads.
+const MAX_ERROR_BODY: u64 = 64 * 1024;
+
 /// `ring`, rather than rustls's default, which needs more than a C compiler to
 /// build statically. rustls marks it deprecated for having no post-quantum key
 /// exchange; TLS 1.3 with a classical one is what it offers.
@@ -62,6 +77,21 @@ pub trait Https: Send + Sync {
         headers: &[(&str, &str)],
         max_body: u64,
     ) -> Result<Response, HttpsError>;
+}
+
+/// Sends one `GET` whose answer may be too large to hold in memory.
+pub trait Download: Send + Sync {
+    /// Writes the body of a `200` to `out`, at most `max_body` bytes of it,
+    /// and leaves the answer's body empty; the body of another status is
+    /// answered and not written. An answer that ends before its end is an
+    /// error.
+    fn download(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        out: &mut dyn Write,
+        max_body: u64,
+    ) -> Result<Response, DownloadError>;
 }
 
 pub struct HttpsClient {
@@ -102,13 +132,13 @@ impl HttpsClient {
     }
 }
 
-impl Https for HttpsClient {
-    fn get(
+impl HttpsClient {
+    /// Sends the request and reads the head of the answer.
+    fn call(
         &self,
         url: &str,
         headers: &[(&str, &str)],
-        max_body: u64,
-    ) -> Result<Response, HttpsError> {
+    ) -> Result<ureq::http::Response<ureq::Body>, HttpsError> {
         if self.no_roots {
             return Err(HttpsError::new("the OS has no CA certificates"));
         }
@@ -116,7 +146,18 @@ impl Https for HttpsClient {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let mut response = request.call().map_err(describe)?;
+        request.call().map_err(describe)
+    }
+}
+
+impl Https for HttpsClient {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_body: u64,
+    ) -> Result<Response, HttpsError> {
+        let mut response = self.call(url, headers)?;
         let status = response.status().as_u16();
         let body = response
             .body_mut()
@@ -125,6 +166,66 @@ impl Https for HttpsClient {
             .read_to_vec()
             .map_err(describe)?;
         Ok(Response { status, body })
+    }
+}
+
+impl Download for HttpsClient {
+    fn download(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        out: &mut dyn Write,
+        max_body: u64,
+    ) -> Result<Response, DownloadError> {
+        let broken = |message: String| DownloadError::Https(HttpsError::new(message));
+        let response = self.call(url, headers).map_err(DownloadError::Https)?;
+        let status = response.status().as_u16();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+        let length = header("content-length").and_then(|value| value.parse::<u64>().ok());
+        let chunked = header("transfer-encoding")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+        let mut body = response.into_body().into_reader();
+        if status != 200 {
+            let mut said = Vec::new();
+            // What arrived of it is enough to report.
+            let _ = body.take(MAX_ERROR_BODY).read_to_end(&mut said);
+            return Ok(Response { status, body: said });
+        }
+        if length.is_some_and(|length| length > max_body) {
+            return Err(DownloadError::TooLarge);
+        }
+        // A body that ends where the connection does cannot be told from one
+        // that was cut off.
+        if length.is_none() && !chunked {
+            return Err(broken("the answer does not say where it ends".to_string()));
+        }
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut received = 0u64;
+        loop {
+            let n = match body.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(broken(format!("the download broke off: {error}"))),
+            };
+            received += n as u64;
+            if received > max_body {
+                return Err(DownloadError::TooLarge);
+            }
+            out.write_all(&buffer[..n]).map_err(DownloadError::Write)?;
+        }
+        if !chunked && length.is_some_and(|length| length != received) {
+            return Err(broken("the download ended early".to_string()));
+        }
+        Ok(Response {
+            status,
+            body: Vec::new(),
+        })
     }
 }
 

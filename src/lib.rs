@@ -9,6 +9,7 @@ pub mod https;
 pub mod image;
 pub mod launch;
 pub mod metadata;
+pub mod objects;
 pub mod run;
 pub mod secrets;
 pub mod supervise;

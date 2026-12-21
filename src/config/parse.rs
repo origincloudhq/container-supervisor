@@ -14,8 +14,8 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use super::model::{
-    ContainerConfig, EnvValue, File, FileSource, ImageConfig, ImageRef, RestartPolicy, SecretRef,
-    User, VolumeMount,
+    ContainerConfig, EnvValue, File, FileSource, ImageConfig, ImageRef, ObjectRef, RestartPolicy,
+    SecretRef, User, VolumeMount,
 };
 
 /// The schema version this supervisor understands.
@@ -261,13 +261,13 @@ fn parse_files(config: &Obj, defaults: Defaults) -> Result<Vec<File>, Refusal> {
         let source = match (
             file.optional_str("content")?,
             file.optional_str("secret")?,
-            file.optional_str("object")?,
+            file.optional_obj("object")?,
         ) {
             (Some(content), None, None) => FileSource::Content(content.to_string()),
             (None, Some(secret), None) => {
                 FileSource::Secret(secret_version(&file.child("secret"), secret)?)
             }
-            (None, None, Some(object)) => FileSource::Object(object.to_string()),
+            (None, None, Some(object)) => FileSource::Object(parse_object(&object)?),
             _ => {
                 return Err(invalid(
                     file.path.clone(),
@@ -278,6 +278,23 @@ fn parse_files(config: &Obj, defaults: Defaults) -> Result<Vec<File>, Refusal> {
         files.push(File { path, mode, source });
     }
     Ok(files)
+}
+
+/// The `object` of a file, `{bucket, key}`.
+fn parse_object(object: &Obj) -> Result<ObjectRef, Refusal> {
+    object.only(&["bucket", "key"])?;
+    let bucket = object.required_str("bucket")?;
+    let key = object.required_str("key")?;
+    if key.is_empty() {
+        return Err(invalid(object.child("key"), "must not be empty"));
+    }
+    ObjectRef::new(bucket, key).ok_or_else(|| {
+        invalid(
+            object.child("bucket"),
+            "is not a bucket's full name, //objectstorage.origincloudapis.eu/\
+             projects/{project}/regions/{region}/buckets/{bucket}",
+        )
+    })
 }
 
 /// A `secret` of `env` or `files`: nothing but a secret version's full name
@@ -782,25 +799,85 @@ mod tests {
     }
 
     #[test]
-    fn objects_and_registry_credentials_parse_but_are_refused() {
-        let cases = [
+    fn registry_credentials_parse_but_are_refused() {
+        let parsed = parse(json!({ "image": "nginx", "registryCredentials": SECRET }))
+            .unwrap()
+            .container;
+        let field = "registryCredentials";
+        assert_eq!(parsed.first_unsupported_field().as_deref(), Some(field));
+        let message = Refusal::Unsupported {
+            field: field.into(),
+        }
+        .to_string();
+        assert!(message.contains(field) && !message.contains(SECRET));
+    }
+
+    const BUCKET: &str = "//objectstorage.origincloudapis.eu/projects/p-1/regions/eu-central1/\
+                          buckets/conf.example";
+
+    fn with_object(object: Value) -> Result<ImageConfig, Refusal> {
+        parse(json!({ "image": "nginx", "files": [{ "path": "/k", "object": object }] }))
+    }
+
+    #[test]
+    fn an_object_is_a_bucket_and_a_key_and_is_supported() {
+        let key = "a dir//../b+%ü.conf";
+        let parsed = with_object(json!({ "bucket": BUCKET, "key": key }))
+            .unwrap()
+            .container;
+        assert_eq!(parsed.first_unsupported_field(), None);
+        let FileSource::Object(object) = &parsed.files[0].source else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(
+            (object.region(), object.bucket(), object.key()),
+            ("eu-central1", "conf.example", key)
+        );
+    }
+
+    #[test]
+    fn an_object_of_another_shape_is_refused_with_the_field_named() {
+        const FIELD: &str = "config.files[0].object";
+        let mut cases = vec![
+            (json!("o"), FIELD.to_string()),
+            (json!([BUCKET, "k"]), FIELD.to_string()),
+            (json!({ "key": "k" }), format!("{FIELD}.bucket")),
+            (json!({ "bucket": BUCKET }), format!("{FIELD}.key")),
             (
-                json!({ "image": "nginx", "files": [{ "path": "/k", "object": "o" }] }),
-                "files[0]",
+                json!({ "bucket": BUCKET, "key": "" }),
+                format!("{FIELD}.key"),
             ),
             (
-                json!({ "image": "nginx", "registryCredentials": SECRET }),
-                "registryCredentials",
+                json!({ "bucket": BUCKET, "key": 1 }),
+                format!("{FIELD}.key"),
+            ),
+            (
+                json!({ "bucket": BUCKET, "key": "k", "version": "1" }),
+                format!("{FIELD}.version"),
             ),
         ];
-        for (config, field) in cases {
-            let parsed = parse(config).unwrap().container;
-            assert_eq!(parsed.first_unsupported_field().as_deref(), Some(field));
-            let message = Refusal::Unsupported {
-                field: field.into(),
+        for bucket in [
+            "conf",
+            "projects/p/regions/r/buckets/b",
+            "//objectstorage.example.com/projects/p/regions/r/buckets/b",
+            "//objectstorage.origincloudapis.eu/projects/p/buckets/b",
+            "//objectstorage.origincloudapis.eu/projects/p/regions/r/buckets/",
+            "//objectstorage.origincloudapis.eu/projects/p/regions/r/buckets/..",
+            "//objectstorage.origincloudapis.eu/projects/p/regions/r/buckets/b/objects/k",
+            "//objectstorage.origincloudapis.eu/projects/p/regions/r.example.com/buckets/b",
+            "//objectstorage.origincloudapis.eu/projects/p/regions/r@x/buckets/b",
+            "//objectstorage.origincloudapis.eu/projects/p/regions/r/buckets/b?x",
+        ] {
+            cases.push((
+                json!({ "bucket": bucket, "key": "k" }),
+                format!("{FIELD}.bucket"),
+            ));
+        }
+        for (object, field) in cases {
+            match with_object(object.clone()) {
+                Err(Refusal::Invalid { field: got, .. }) => assert_eq!(got, field, "{object}"),
+                other => panic!("{object}: {other:?}"),
             }
-            .to_string();
-            assert!(message.contains(field) && !message.contains(SECRET));
         }
     }
 

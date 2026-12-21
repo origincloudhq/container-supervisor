@@ -23,6 +23,9 @@ use http::{Method, Request, Transport};
 const TOKEN_PATH: &str = "/latest/api/token";
 const CONFIG_PATH: &str = "/origin/v1/image-config";
 const SERVICE_ACCOUNT_TOKEN_PATH: &str = "/latest/meta-data/service-account/token";
+/// Answers the service account's id; with that id appended, its temporary
+/// S3 credentials.
+const SECURITY_CREDENTIALS_PATH: &str = "/latest/meta-data/iam/security-credentials/";
 const TOKEN_TTL_HEADER: &str = "X-Origincloud-Metadata-Token-TTL-Seconds";
 const TOKEN_HEADER: &str = "X-Origincloud-Metadata-Token";
 /// The longest TTL the service grants.
@@ -146,7 +149,7 @@ impl<'a, T: Transport, C: Clock> MetadataClient<'a, T, C> {
         let token = self.token.clone().unwrap_or_default();
         let request = Request {
             method: Method::Get,
-            path: CONFIG_PATH,
+            path: CONFIG_PATH.into(),
             headers: vec![(TOKEN_HEADER, token)],
         };
         match self.transport.send(&request) {
@@ -189,7 +192,7 @@ impl<'a, T: Transport, C: Clock> MetadataClient<'a, T, C> {
 fn session_token<T: Transport + ?Sized>(transport: &T) -> Result<String, Failure> {
     let request = Request {
         method: Method::Put,
-        path: TOKEN_PATH,
+        path: TOKEN_PATH.into(),
         headers: vec![(TOKEN_TTL_HEADER, TOKEN_TTL_SECONDS.to_string())],
     };
     let response = transport.send(&request).map_err(|_| Failure::Unreachable)?;
@@ -259,37 +262,134 @@ impl From<Failure> for TokenError {
     }
 }
 
-/// The service account's current access token. It lives for minutes, so it
-/// is asked for when it is needed and not kept. A `401` is answered with a
-/// new session token, once.
-pub fn service_account_token<T: Transport + ?Sized>(
+/// A `GET` with a session token. A `401` is answered with a new session
+/// token, once.
+fn get_with_session<T: Transport + ?Sized>(
     transport: &T,
-) -> Result<AccessToken, TokenError> {
+    path: &str,
+) -> Result<http::Response, Failure> {
     let mut renewed = false;
     loop {
         let request = Request {
             method: Method::Get,
-            path: SERVICE_ACCOUNT_TOKEN_PATH,
+            path: path.to_string().into(),
             headers: vec![(TOKEN_HEADER, session_token(transport)?)],
         };
-        let response = transport
-            .send(&request)
-            .map_err(|_| TokenError::Unreachable)?;
-        return match response.status {
-            200 => serde_json::from_slice::<serde_json::Value>(&response.body)
-                .ok()
-                .and_then(|answer| answer["access_token"].as_str().map(str::to_string))
-                .filter(|token| !token.is_empty() && !token.chars().any(char::is_control))
-                .map(AccessToken)
-                .ok_or(TokenError::BadAnswer),
-            401 if !renewed => {
-                renewed = true;
-                continue;
-            }
-            404 => Err(TokenError::NoServiceAccount),
-            status => Err(TokenError::Status(status)),
-        };
+        let response = transport.send(&request).map_err(|_| Failure::Unreachable)?;
+        if response.status != 401 || renewed {
+            return Ok(response);
+        }
+        renewed = true;
     }
+}
+
+/// The service account's current access token. It lives for minutes, so it
+/// is asked for when it is needed and not kept.
+pub fn service_account_token<T: Transport + ?Sized>(
+    transport: &T,
+) -> Result<AccessToken, TokenError> {
+    let response = get_with_session(transport, SERVICE_ACCOUNT_TOKEN_PATH)?;
+    match response.status {
+        200 => serde_json::from_slice::<serde_json::Value>(&response.body)
+            .ok()
+            .and_then(|answer| answer["access_token"].as_str().map(str::to_string))
+            .filter(|token| !token.is_empty() && !token.chars().any(char::is_control))
+            .map(AccessToken)
+            .ok_or(TokenError::BadAnswer),
+        404 => Err(TokenError::NoServiceAccount),
+        status => Err(TokenError::Status(status)),
+    }
+}
+
+/// Temporary S3 credentials of the service account the instance runs as.
+/// `Debug` does not print them.
+pub struct S3Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: String,
+}
+
+impl fmt::Debug for S3Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("S3Credentials(<redacted>)")
+    }
+}
+
+/// Why there are no S3 credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialsError {
+    /// The instance runs as no service account.
+    NoServiceAccount,
+    Unreachable,
+    Status(u16),
+    BadAnswer,
+}
+
+impl fmt::Display for CredentialsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CredentialsError::NoServiceAccount => f.write_str(
+                "this instance runs as no service account, so it cannot read objects; \
+                 launch it with one that may",
+            ),
+            CredentialsError::Unreachable => f.write_str("the metadata service is not reachable"),
+            CredentialsError::Status(status) => write!(
+                f,
+                "the metadata service answers {status} for the S3 credentials"
+            ),
+            CredentialsError::BadAnswer => {
+                f.write_str("the metadata service sent S3 credentials that cannot be used")
+            }
+        }
+    }
+}
+
+impl From<Failure> for CredentialsError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Unreachable => CredentialsError::Unreachable,
+            Failure::Status(404) => CredentialsError::NoServiceAccount,
+            Failure::Status(status) => CredentialsError::Status(status),
+            Failure::BadAnswer => CredentialsError::BadAnswer,
+        }
+    }
+}
+
+/// The service account's temporary S3 credentials. They expire, so they are
+/// asked for at every start of the container and not kept.
+pub fn s3_credentials<T: Transport + ?Sized>(
+    transport: &T,
+) -> Result<S3Credentials, CredentialsError> {
+    let read = |path: &str| -> Result<Vec<u8>, CredentialsError> {
+        let response = get_with_session(transport, path)?;
+        match response.status {
+            200 => Ok(response.body),
+            status => Err(Failure::Status(status).into()),
+        }
+    };
+    let id = String::from_utf8(read(SECURITY_CREDENTIALS_PATH)?)
+        .map_err(|_| CredentialsError::BadAnswer)?;
+    // It goes into the next request's path.
+    let id = id.trim();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    if id.is_empty() || matches!(id, "." | "..") || !id.bytes().all(plain) {
+        return Err(CredentialsError::BadAnswer);
+    }
+    let answer: serde_json::Value =
+        serde_json::from_slice(&read(&format!("{SECURITY_CREDENTIALS_PATH}{id}"))?)
+            .map_err(|_| CredentialsError::BadAnswer)?;
+    let field = |name: &str| {
+        answer[name]
+            .as_str()
+            .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()))
+            .map(str::to_string)
+            .ok_or(CredentialsError::BadAnswer)
+    };
+    Ok(S3Credentials {
+        access_key_id: field("AccessKeyId")?,
+        secret_access_key: field("SecretAccessKey")?,
+        session_token: field("Token")?,
+    })
 }
 
 enum Attempt {
