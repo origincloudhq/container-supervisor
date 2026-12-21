@@ -13,3 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 serde_json = "1.0.157"
+# containerd's gRPC API: the supervisor talks to the socket, the OS has no ctr.
+containerd-client = "0.9.0"
+# The pull is the only async code; it runs on a runtime of one thread.
+tokio = { version = "1", default-features = false, features = ["rt"] }

@@ -14,6 +14,7 @@ pub mod http;
 
 use std::time::Duration;
 
+use crate::backoff::Backoff;
 use crate::clock::Clock;
 use crate::console::Console;
 use http::{Method, Request, Transport};
@@ -32,26 +33,6 @@ const FAILURE_GRACE: Duration = Duration::from_secs(60);
 
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
-
-/// Doubling delays up to a cap.
-#[derive(Debug)]
-struct Backoff {
-    next: Duration,
-}
-
-impl Backoff {
-    fn new() -> Self {
-        Backoff {
-            next: BACKOFF_START,
-        }
-    }
-
-    fn next_delay(&mut self) -> Duration {
-        let delay = self.next;
-        self.next = (self.next * 2).min(BACKOFF_MAX);
-        delay
-    }
-}
 
 /// What went wrong with one attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,7 +107,7 @@ impl<'a, T: Transport, C: Clock> MetadataClient<'a, T, C> {
     /// Returns the answer's body; [`crate::config::parse_image_config`]
     /// reads it.
     pub fn fetch_image_config(&mut self) -> Vec<u8> {
-        let mut backoff = Backoff::new();
+        let mut backoff = Backoff::new(BACKOFF_START, BACKOFF_MAX);
         let mut streak: Option<Streak> = None;
         loop {
             match self.attempt() {
