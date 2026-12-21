@@ -2,8 +2,9 @@
 //!
 //! They are written to a tmpfs under `/run` that the supervisor mounts, so
 //! that neither an inline content nor a secret reaches the state partition,
-//! and bound into the container. The tmpfs is made afresh for each start. A
-//! secret file belongs to the user and group the container runs as.
+//! and bound into the container. The tmpfs is made afresh for each start.
+//! Objects are downloaded onto it first ([`crate::objects`]). A secret or
+//! object file belongs to the user and group the container runs as.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -15,6 +16,7 @@ use super::spec::Bind;
 use super::user::ResolvedUser;
 use crate::config::model::{File, FileSource};
 use crate::launch;
+use crate::objects::{file_path, names_objects};
 use crate::secrets::Secrets;
 
 /// The launcher's status file in the tmpfs.
@@ -22,9 +24,16 @@ const STATUS: &str = "launcher-status";
 /// How much of what the launcher said is read.
 const MAX_STATUS: u64 = 1024;
 
-/// Empties the tmpfs at `dir` (mounting it first if it is not mounted), then
-/// writes the files and, for secret `env` values, the launcher's, and answers
-/// the binds that put them in place. `launcher` is the supervisor's binary.
+/// An empty tmpfs at `dir`, mounted anew.
+pub fn make_tmpfs(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    host::mount_tmpfs_afresh(dir)
+}
+
+/// Writes the files and, for secret `env` values, the launcher's into the
+/// tmpfs at `dir`, and answers the binds that put them in place. `launcher`
+/// is the supervisor's binary. The tmpfs is made here, unless the block names
+/// objects: then it is made already and holds their downloads.
 pub fn prepare(
     dir: &Path,
     files: &[File],
@@ -35,8 +44,9 @@ pub fn prepare(
     if files.is_empty() && secrets.env.is_empty() {
         return Ok(Vec::new());
     }
-    fs::create_dir_all(dir)?;
-    host::mount_tmpfs_afresh(dir)?;
+    if !names_objects(files) {
+        make_tmpfs(dir)?;
+    }
     let mut binds = write_files(dir, files, secrets, user)?;
     if !secrets.env.is_empty() {
         binds.extend(write_launcher(dir, secrets, user, launcher)?);
@@ -53,6 +63,11 @@ fn write(path: &Path, content: &[u8], mode: u32, owner: Option<&ResolvedUser>) -
         .open(path)?;
     out.write_all(content)?;
     out.flush()?;
+    give(path, mode, owner)
+}
+
+/// Sets a file's owner, if given, and its mode.
+fn give(path: &Path, mode: u32, owner: Option<&ResolvedUser>) -> io::Result<()> {
     if let Some(user) = owner {
         chown(path, Some(user.uid), Some(user.gid))?;
     }
@@ -69,7 +84,8 @@ fn bind(source: PathBuf, destination: &str, read_only: bool) -> Bind {
     }
 }
 
-/// Writes `files` into `dir`, one per index, and answers their binds.
+/// Writes `files` into `dir`, one per index, and answers their binds. An
+/// object is there already, and gets its owner and mode.
 pub fn write_files(
     dir: &Path,
     files: &[File],
@@ -78,8 +94,9 @@ pub fn write_files(
 ) -> io::Result<Vec<Bind>> {
     let mut binds = Vec::new();
     for (index, file) in files.iter().enumerate() {
-        let (content, owner) = match &file.source {
-            FileSource::Content(content) => (content.as_bytes(), None),
+        let path = file_path(dir, index);
+        match &file.source {
+            FileSource::Content(content) => write(&path, content.as_bytes(), file.mode, None)?,
             FileSource::Secret(_) => {
                 let payload = secrets
                     .files
@@ -89,16 +106,10 @@ pub fn write_files(
                     .ok_or_else(|| {
                         io::Error::other(format!("files[{index}]'s secret was not fetched"))
                     })?;
-                (payload, Some(user))
+                write(&path, payload, file.mode, Some(user))?;
             }
-            FileSource::Object(_) => {
-                return Err(io::Error::other(format!(
-                    "files[{index}] is an object, not supported yet"
-                )));
-            }
-        };
-        let path = dir.join(format!("file-{index}"));
-        write(&path, content, file.mode, owner)?;
+            FileSource::Object(_) => give(&path, file.mode, Some(user))?,
+        }
         binds.push(bind(path, &file.path, true));
     }
     Ok(binds)
@@ -141,7 +152,7 @@ pub fn launcher_failure(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::model::SecretRef;
+    use crate::config::model::{ObjectRef, SecretRef};
     use crate::secrets::Payload;
     use std::os::unix::fs::MetadataExt;
 
@@ -202,15 +213,36 @@ mod tests {
         assert_eq!(mode(&binds[1].source), 0o400);
     }
 
+    fn object(path: &str, mode: u32) -> File {
+        let bucket = "//objectstorage.origincloudapis.eu/projects/p/regions/r/buckets/b";
+        File {
+            path: path.to_string(),
+            mode,
+            source: FileSource::Object(ObjectRef::new(bucket, "k").unwrap()),
+        }
+    }
+
     #[test]
-    fn a_secret_that_was_not_fetched_and_an_object_are_refused() {
+    fn a_downloaded_object_gets_its_mode_and_is_bound_read_only() {
         let dir = tempfile::tempdir().unwrap();
-        let object = File {
-            path: "/o".into(),
-            mode: 0o400,
-            source: FileSource::Object("o".into()),
-        };
-        for refused in [secret("/s", 0o400), object] {
+        fs::write(file_path(dir.path(), 0), "downloaded").unwrap();
+        let binds = write_files(
+            dir.path(),
+            &[object("/etc/app.conf", 0o640)],
+            &Secrets::default(),
+            &me(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(binds[0].destination, "/etc/app.conf");
+        assert!(binds[0].read_only);
+        assert_eq!(fs::read(&binds[0].source).unwrap(), b"downloaded");
+        assert_eq!(mode(&binds[0].source), 0o640);
+    }
+
+    #[test]
+    fn a_secret_or_object_that_was_not_fetched_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for refused in [secret("/s", 0o400), object("/o", 0o400)] {
             let result = write_files(dir.path(), &[refused], &Secrets::default(), &me(dir.path()));
             assert!(result.is_err());
         }

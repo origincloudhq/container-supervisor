@@ -60,6 +60,61 @@ impl fmt::Display for SecretRef {
     }
 }
 
+/// An object in a bucket, `{bucket, key}`: where the content of a file is.
+/// Neither is a secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectRef {
+    region: String,
+    bucket: String,
+    key: String,
+}
+
+impl ObjectRef {
+    /// `None` unless `bucket` is a bucket's full name,
+    /// `//objectstorage.origincloudapis.eu/projects/{project}/regions/{region}/buckets/{bucket}`,
+    /// and `key` is not empty. The region becomes part of a host name and
+    /// the bucket a segment of a path, so both are held to that.
+    pub fn new(bucket: &str, key: impl Into<String>) -> Option<Self> {
+        let path = bucket.strip_prefix("//objectstorage.origincloudapis.eu/")?;
+        let made_of = |id: &str, more: &[u8]| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || more.contains(&b))
+        };
+        let key = key.into();
+        match path.split('/').collect::<Vec<_>>()[..] {
+            ["projects", p, "regions", r, "buckets", b]
+                if made_of(p, b"-_")
+                    && made_of(r, b"-")
+                    && made_of(b, b"-_.")
+                    && !matches!(b, "." | "..")
+                    && !key.is_empty() =>
+            {
+                Some(ObjectRef {
+                    region: r.to_string(),
+                    bucket: b.to_string(),
+                    key,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    /// The bucket's id, not its full name.
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
 /// `[registry/]repository[:tag][@sha256:digest]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRef {
@@ -108,8 +163,7 @@ impl fmt::Debug for EnvValue {
 pub enum FileSource {
     Content(String),
     Secret(SecretRef),
-    /// An object, named as the block names it.
-    Object(String),
+    Object(ObjectRef),
 }
 
 impl fmt::Debug for FileSource {
@@ -175,17 +229,11 @@ pub struct ImageConfig {
 
 impl ContainerConfig {
     /// The first field this version of the supervisor cannot honour yet:
-    /// `object` files and `registryCredentials`. A block that uses one is refused, not run
-    /// with the field ignored.
+    /// `registryCredentials`. A block that uses it is refused, not run with
+    /// the field ignored.
     pub fn first_unsupported_field(&self) -> Option<String> {
-        if self.registry_credentials.is_some() {
-            return Some("registryCredentials".to_string());
-        }
-        for (i, file) in self.files.iter().enumerate() {
-            if matches!(file.source, FileSource::Object(_)) {
-                return Some(format!("files[{i}]"));
-            }
-        }
-        None
+        self.registry_credentials
+            .is_some()
+            .then(|| "registryCredentials".to_string())
     }
 }

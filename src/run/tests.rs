@@ -87,7 +87,10 @@ fn start(api: Api, shutdown: &Shutdown) -> (String, String) {
     };
     let console = Console::new(4096);
     let lines = Arc::new(Lines::default());
-    let fetcher = Arc::new(SecretFetcher::new(Box::new(Metadata), Arc::new(api)));
+    let sources = Arc::new(Sources {
+        secrets: SecretFetcher::new(Box::new(Metadata), Arc::new(api)),
+        objects: ObjectFetcher::platform(),
+    });
     let error = run_container(
         &config(),
         &image,
@@ -95,7 +98,7 @@ fn start(api: Api, shutdown: &Shutdown) -> (String, String) {
         lines.clone(),
         &console,
         shutdown,
-        &fetcher,
+        &sources,
     )
     .unwrap_err();
     let mut written = Vec::new();

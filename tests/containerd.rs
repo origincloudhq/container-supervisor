@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -27,17 +27,18 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use origin_container_supervisor::clock::SystemClock;
 use origin_container_supervisor::config::model::{
-    ContainerConfig, EnvValue, File, FileSource, ImageRef, RestartPolicy, SecretRef, User,
-    VolumeMount,
+    ContainerConfig, EnvValue, File, FileSource, ImageRef, ObjectRef, RestartPolicy, SecretRef,
+    User, VolumeMount,
 };
 use origin_container_supervisor::console::Console;
-use origin_container_supervisor::https::{Https, HttpsError};
+use origin_container_supervisor::https::{Download, DownloadError, Https, HttpsError};
 use origin_container_supervisor::image::containerd::{ContainerdPuller, SOCKET};
 use origin_container_supervisor::image::record::DigestRecord;
 use origin_container_supervisor::image::{PinnedImage, ensure_image};
 use origin_container_supervisor::metadata::http::{Method, Request, Response, Transport};
+use origin_container_supervisor::objects::ObjectFetcher;
 use origin_container_supervisor::run::output::{Journal, JournalAndConsole};
-use origin_container_supervisor::run::{RunError, RunPaths, run_container};
+use origin_container_supervisor::run::{RunError, RunPaths, Sources, run_container};
 use origin_container_supervisor::secrets::SecretFetcher;
 use origin_container_supervisor::supervise::Shutdown;
 use sha2::{Digest, Sha256};
@@ -51,13 +52,25 @@ fn socket() -> String {
 const ENV_PAYLOAD: &[u8] = b"origin-secret-env-5d1e a'b \"c\" $d\nsecond line";
 const FILE_PAYLOAD: &[u8] = b"origin-secret-file-9b42\0\xff\n";
 
-/// The metadata service and Secret Manager.
+/// The content of the object the stub S3 serves, and the credentials it
+/// wants a request signed with.
+const OBJECT: &[u8] = b"origin-object-content-7c30\0\xff\n";
+const S3_KEY_ID: &str = "origin-s3-key-id-e18a";
+const S3_SECRET_KEY: &str = "origin-s3-secret-key-44fd";
+const S3_TOKEN: &str = "origin-s3-session-token-2b96";
+
+/// The metadata service, Secret Manager and S3.
 struct Stub;
 
 impl Transport for Stub {
     fn send(&self, request: &Request) -> io::Result<Response> {
+        let credentials = "/latest/meta-data/iam/security-credentials/";
         let body = match request.method {
             Method::Put => "session".to_string(),
+            Method::Get if request.path == credentials => "sa-1".to_string(),
+            Method::Get if request.path.starts_with(credentials) => format!(
+                r#"{{"Code":"Success","AccessKeyId":"{S3_KEY_ID}","SecretAccessKey":"{S3_SECRET_KEY}","Token":"{S3_TOKEN}"}}"#
+            ),
             Method::Get => r#"{"access_token":"t","token_type":"Bearer"}"#.to_string(),
         };
         Ok(Response {
@@ -82,8 +95,39 @@ impl Https for Stub {
     }
 }
 
-fn stub_secrets() -> SecretFetcher {
-    SecretFetcher::new(Box::new(Stub), Arc::new(Stub))
+/// S3 with one object, `app/app.conf`; any other key is not there.
+impl Download for Stub {
+    fn download(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        out: &mut dyn Write,
+        _: u64,
+    ) -> Result<Response, DownloadError> {
+        assert!(headers.iter().any(|(name, value)| *name == "authorization"
+            && value.contains(&format!("Credential={S3_KEY_ID}/"))));
+        if url != "https://objectstorage.r.origincloud.zone/b/app/app.conf" {
+            let body = b"<Error><Code>NoSuchKey</Code></Error>".to_vec();
+            return Ok(Response { status: 404, body });
+        }
+        out.write_all(OBJECT).map_err(DownloadError::Write)?;
+        Ok(Response {
+            status: 200,
+            body: Vec::new(),
+        })
+    }
+}
+
+fn stub_sources() -> Sources {
+    Sources {
+        secrets: SecretFetcher::new(Box::new(Stub), Arc::new(Stub)),
+        objects: ObjectFetcher::new(Box::new(Stub), Arc::new(Stub)),
+    }
+}
+
+fn object(key: &str) -> FileSource {
+    let bucket = "//objectstorage.origincloudapis.eu/projects/p/regions/r/buckets/b";
+    FileSource::Object(ObjectRef::new(bucket, key).unwrap())
 }
 
 fn secret(name: &str) -> SecretRef {
@@ -196,7 +240,7 @@ fn try_run(
         sink,
         &console,
         &Shutdown::new(),
-        &Arc::new(stub_secrets()),
+        &Arc::new(stub_sources()),
     )?;
 
     let mut journal = Vec::new();
@@ -447,5 +491,87 @@ fn runs_the_container_with_secrets_that_never_reach_the_disk() {
     assert!(
         error.contains("cannot execute \"no-such-command\""),
         "{error}"
+    );
+}
+
+#[test]
+#[ignore = "needs root, containerd and a registry"]
+fn runs_the_container_with_an_object_file() {
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(dir.path());
+    let image = pull(
+        &image_ref(Some(TAG), None),
+        &dir.path().join("state"),
+        &Console::new(1 << 20),
+    );
+
+    let mut config = container(image_ref(Some(TAG), None));
+    config.command = Some(vec!["/bin/sh".into(), "-c".into()]);
+    config.args = Some(vec![
+        [
+            "echo \"file=$(sha256sum /etc/app/app.conf | cut -d' ' -f1)\"",
+            "echo \"stat=$(stat -c '%a %u %g' /etc/app/app.conf)\"",
+            "(echo more >> /etc/app/app.conf) 2>&1 | sed 's/^/write: /'",
+        ]
+        .join("\n"),
+    ]);
+    // An inline file next to it, on the same tmpfs.
+    config.files = vec![
+        File {
+            path: "/etc/app/app.conf".to_string(),
+            mode: 0o640,
+            source: object("app/app.conf"),
+        },
+        File {
+            path: "/etc/app/other".to_string(),
+            mode: 0o444,
+            source: FileSource::Content("inline".to_string()),
+        },
+    ];
+    config.user = Some(User {
+        uid: 1000,
+        gid: Some(1001),
+    });
+
+    // Twice: each start fetches onto a tmpfs of its own.
+    for _ in 0..2 {
+        let run = run(&config, &image, &paths, dir.path());
+        assert_eq!(run.code, 0, "{}", run.console);
+        let journal = run.journal.join("");
+        for expected in [
+            format!("MESSAGE=file={}\n", sha256(OBJECT)),
+            "MESSAGE=stat=640 1000 1001\n".to_string(),
+        ] {
+            assert!(journal.contains(&expected), "{expected:?} not in {journal}");
+        }
+        assert!(journal.contains("Read-only file system"), "{journal}");
+        for text in [&journal, &run.console] {
+            for secret in ["origin-object-content-", "origin-s3-"] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    }
+
+    let root: PathBuf = std::env::var("ORIGIN_TEST_CONTAINERD_ROOT")
+        .unwrap_or_else(|_| "/var/lib/containerd".to_string())
+        .into();
+    for needle in [&b"origin-object-content-"[..], b"origin-s3-"] {
+        let mut found = Vec::new();
+        files_with(&root, needle, &mut found);
+        assert!(found.is_empty(), "on disk: {found:?}");
+    }
+
+    // An object that is not there fails the start, before the container.
+    config.files[0].source = object("app/missing");
+    let error = match try_run(&config, &image, &paths, dir.path()) {
+        Ok(run) => panic!("it ran: {}", run.console),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(
+        error,
+        "files[0].object: cannot fetch the object: S3 answers 404 NoSuchKey"
     );
 }

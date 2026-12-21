@@ -8,8 +8,8 @@
 //!    container's file system is made from the image every time and only the
 //!    volumes keep data (`docker run --rm`);
 //! 2. reads the image's config, and puts a snapshot on top of its layers
-//!    (before all of this, the block's secrets are fetched: without one of
-//!    them there is no start);
+//!    (before all of this, the block's secrets and objects are fetched:
+//!    without one of them there is no start);
 //! 3. works out the user, the command, the environment and the mounts, and
 //!    writes them as an OCI spec ([`spec`]);
 //! 4. creates the container and its task and starts it, reading its output
@@ -43,6 +43,7 @@ use crate::config::model::ContainerConfig;
 use crate::console::Console;
 use crate::image::PinnedImage;
 use crate::launch;
+use crate::objects::{self, ObjectFetcher};
 use crate::secrets::{self, SecretFetcher, Secrets};
 use crate::supervise::Shutdown;
 use crate::volumes;
@@ -141,6 +142,22 @@ fn host_binds(config: &ContainerConfig, paths: &RunPaths) -> Result<Vec<Bind>, R
     Ok(binds)
 }
 
+/// Where what a block only names comes from: secret values and objects.
+pub struct Sources {
+    pub secrets: SecretFetcher,
+    pub objects: ObjectFetcher,
+}
+
+impl Sources {
+    /// The platform's services, with the instance's credentials.
+    pub fn platform() -> Self {
+        Sources {
+            secrets: SecretFetcher::platform(),
+            objects: ObjectFetcher::platform(),
+        }
+    }
+}
+
 /// One start of the container, up to its exit. Answers the exit code.
 pub fn run_container(
     config: &ContainerConfig,
@@ -149,9 +166,9 @@ pub fn run_container(
     sink: Arc<dyn LineSink>,
     console: &Console,
     shutdown: &Shutdown,
-    fetcher: &Arc<SecretFetcher>,
+    sources: &Arc<Sources>,
 ) -> Result<u32, RunError> {
-    let secrets = fetch_secrets(config, fetcher, shutdown)?;
+    let secrets = fetch(config, paths, sources, shutdown)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -159,36 +176,53 @@ pub fn run_container(
     runtime.block_on(run(config, image, paths, sink, console, shutdown, &secrets))
 }
 
-/// The block's secrets, fetched on a thread of their own, so that the OS
-/// shutting down does not have to wait for a service that does not answer.
-fn fetch_secrets(
+/// The block's secrets, and its objects put on the tmpfs, on a thread of
+/// their own, so that the OS shutting down does not have to wait for a
+/// service that does not answer.
+fn fetch(
     config: &ContainerConfig,
-    fetcher: &Arc<SecretFetcher>,
+    paths: &RunPaths,
+    sources: &Arc<Sources>,
     shutdown: &Shutdown,
 ) -> Result<Secrets, RunError> {
-    if !secrets::names_secrets(config) {
+    if !secrets::names_secrets(config) && !objects::names_objects(&config.files) {
         return Ok(Secrets::default());
     }
     let (sender, fetched) = channel();
-    let (config, fetcher) = (config.clone(), fetcher.clone());
+    let (config, dir, sources) = (config.clone(), paths.files.clone(), sources.clone());
     thread::spawn(move || {
         // Nobody listens after a shutdown.
-        let _ = sender.send(fetcher.fetch(&config));
+        let _ = sender.send(fetch_all(&config, &dir, &sources));
     });
     loop {
         if shutdown.requested() {
             return Err(RunError::new(
-                "the OS is shutting down; the secrets are not waited for",
+                "the OS is shutting down; secrets and objects are not waited for",
             ));
         }
         match fetched.recv_timeout(Duration::from_millis(100)) {
-            Ok(result) => return result.map_err(RunError::other),
+            Ok(result) => return result,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(RunError::new("fetching the secrets failed"));
+                return Err(RunError::new("fetching secrets and objects failed"));
             }
         }
     }
+}
+
+/// The secrets first: they are small, and without them nothing need be
+/// downloaded.
+fn fetch_all(config: &ContainerConfig, dir: &Path, sources: &Sources) -> Result<Secrets, RunError> {
+    let secrets = sources.secrets.fetch(config).map_err(RunError::other)?;
+    if objects::names_objects(&config.files) {
+        files::make_tmpfs(dir)
+            .map_err(|error| RunError::new(format!("cannot make the files' tmpfs: {error}")))?;
+        sources
+            .objects
+            .fetch(&config.files, dir)
+            .map_err(RunError::other)?;
+    }
+    Ok(secrets)
 }
 
 async fn run(
@@ -238,8 +272,14 @@ async fn run(
 
     let mut binds = host_binds(config, paths)?;
     binds.extend(
-        files::prepare(&paths.files, &config.files, secrets, &user, &paths.launcher)
-            .map_err(|error| RunError::new(format!("cannot write the block's files: {error}")))?,
+        files::prepare(&paths.files, &config.files, secrets, &user, &paths.launcher).map_err(
+            |error| {
+                RunError::new(format!(
+                    "cannot write the block's files: {}",
+                    objects::cannot_write(&error)
+                ))
+            },
+        )?,
     );
 
     let spec = build_spec(SpecInput {

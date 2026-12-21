@@ -146,3 +146,84 @@ fn a_server_that_does_not_answer_runs_into_the_deadline() {
     assert!(client.get(&server.url, &[], 1024).is_err());
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+/// Downloads from `server`, answering what was written and how it went.
+fn download(server: &Server, max: u64) -> (Vec<u8>, Result<Response, DownloadError>) {
+    let mut out = Vec::new();
+    let result = client(server).download(&server.url, &[], &mut out, max);
+    (out, result)
+}
+
+fn chunked(chunks: &[&str], finished: bool) -> Vec<u8> {
+    let mut answer =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_string();
+    for chunk in chunks {
+        answer.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+    }
+    if finished {
+        answer.push_str("0\r\n\r\n");
+    }
+    answer.into_bytes()
+}
+
+#[test]
+fn a_download_is_written_out_whole() {
+    let large = "x".repeat(300_000);
+    for answer in [ok(&large), chunked(&[&large[..1000], &large[1000..]], true)] {
+        let (out, result) = download(&serve(Some(answer)), large.len() as u64);
+        let response = result.unwrap();
+        assert_eq!((response.status, response.body.len()), (200, 0));
+        assert_eq!(out, large.as_bytes());
+    }
+}
+
+#[test]
+fn a_download_over_the_limit_stops_whatever_the_length_says() {
+    let large = "x".repeat(200_000);
+    let (out, result) = download(&serve(Some(ok(&large))), 100_000);
+    assert!(matches!(result, Err(DownloadError::TooLarge)), "{result:?}");
+    assert!(out.is_empty());
+    // No length is said: only counting what arrives finds it.
+    let (out, result) = download(&serve(Some(chunked(&[&large], true))), 100_000);
+    assert!(matches!(result, Err(DownloadError::TooLarge)), "{result:?}");
+    assert!(out.len() <= 100_000);
+}
+
+#[test]
+fn a_download_that_ends_early_is_an_error() {
+    for answer in [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec(),
+        chunked(&["short"], false),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nshort".to_vec(),
+    ] {
+        let (_, result) = download(&serve(Some(answer.clone())), 1000);
+        assert!(
+            matches!(result, Err(DownloadError::Https(_))),
+            "{}: {result:?}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+}
+
+#[test]
+fn another_status_is_answered_and_not_written() {
+    let answer = b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope";
+    let (out, result) = download(&serve(Some(answer.to_vec())), 1);
+    let response = result.unwrap();
+    assert_eq!((response.status, &response.body[..]), (404, &b"nope"[..]));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_path_is_sent_as_it_is_written() {
+    let server = serve(Some(ok("")));
+    let path = "/b//a/./../%20%2B%25%C3%BC/..";
+    let url = server.url.replace("/path", path);
+    let mut out = Vec::new();
+    client(&server).download(&url, &[], &mut out, 1).unwrap();
+    let request = server.seen.recv().unwrap();
+    assert!(
+        request.starts_with(&format!("GET {path} HTTP/1.1\r\n")),
+        "{request}"
+    );
+}

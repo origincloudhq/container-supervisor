@@ -23,7 +23,8 @@ and the image's SBOM points at this source, which anyone can build.
 - It gives the container no network of its own: no port mapping, no bridge.
 - It does not pull configuration from anywhere but the instance's metadata
   service. The values of the secrets the configuration names come from Secret
-  Manager, see [Secrets](#secrets).
+  Manager, see [Secrets](#secrets), and the objects it names from their
+  buckets, see [Objects](#objects).
 
 ## Status
 
@@ -42,7 +43,8 @@ the pulled digest, a snapshot made afresh for each start): on the host's
 network, in its own PID, mount, IPC and UTS namespaces, with containerd's
 default capabilities and Docker's default seccomp profile, never privileged.
 `command`/`args`, `env`, `workingDir` and `user` replace or extend the image's
-as Docker does, secret values are fetched as [Secrets](#secrets) describes,
+as Docker does, secret values are fetched as [Secrets](#secrets) describes and objects as
+[Objects](#objects) does,
 `files` are written to a tmpfs under `/run` and bound
 read-only, volumes are bound from `/var/lib/origin/volumes/<volume id>`, and
 the container's stdout and stderr go to journald (the stream is the
@@ -100,6 +102,39 @@ fails like any other. Containers without a secret `env` value start without it.
 
 What the container does with a value is up to it: what it prints goes to the
 journal and the serial console like all its output.
+
+## Objects
+
+A `files` entry may name an object in a bucket instead of holding its content,
+for configuration kept in object storage:
+
+```json
+{ "path": "/etc/app/app.conf",
+  "object": { "bucket": "//objectstorage.origincloudapis.eu/projects/{project}/regions/{region}/buckets/{bucket}",
+              "key": "app/app.conf" } }
+```
+
+At **every start** of the container, restarts included, the supervisor gets
+temporary S3 credentials of the instance's service account from the metadata
+service and reads each object with a signed `GetObject` over HTTPS from
+`objectstorage.{region}.origincloud.zone`, the region being the bucket's,
+path-style. So a changed object takes effect at the next restart. The service
+account needs to be allowed to read the objects. The key is taken byte for
+byte: repeated slashes and `.` or `..` segments are part of it.
+
+- An object is at most **64 MiB**. All files share a tmpfs under `/run`, which
+  holds at most half of the instance's memory.
+- The file has the entry's `mode`, belongs to the user and group the container
+  runs as and is bound read-only at its `path`, as a secret file is.
+- If an object cannot be had whole, the container is not started: the console
+  names the field (`files[1].object`) and S3's error code, message and request
+  id, and the start is retried with the restart delays. The object may be
+  written after the instance is launched.
+- The supervisor writes no content and no credential to the console, the
+  journal or the disk.
+
+**Secrets belong in Secret Manager, not in objects**: use a `secret` file or
+`env` value for them (see [Secrets](#secrets)).
 
 ## Build and test
 
