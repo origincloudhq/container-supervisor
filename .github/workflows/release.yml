@@ -1,0 +1,164 @@
+# Releases the supervisor on a version tag, vX.Y.Z (or vX.Y.Z-<suffix> for a
+# prerelease): builds the static binary and the Debian package
+# origin-container-supervisor reproducibly, attaches them and SHA256SUMS to
+# the GitHub release, and has the package archive publish that release to
+# packages.origincloud.eu. The README says how to make one.
+#
+# Actions are pinned by commit SHA.
+name: Release
+run-name: Release ${{ github.ref_name }}
+
+on:
+  push:
+    tags: ['v*']
+
+# One release at a time.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Before anything is built, so that a wrong tag costs seconds. The tag
+  # reaches the shell through the environment, never interpolated into the
+  # script.
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A release is a commit of main, which CI has checked.
+      - name: Check the tag is on main
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+            echo "::error::${GITHUB_REF_NAME} isn't a commit of main: releases are made from main"
+            exit 1
+          fi
+
+      - name: Check the version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: release/version.sh "${TAG}" | tee -a "${GITHUB_OUTPUT}"
+
+  build:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: rustup toolchain install
+
+      # containerd-client compiles containerd's protobuf files.
+      - name: protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      # Two builds of this commit, the second from another path, must be
+      # byte-identical, or nothing is released.
+      - name: Check the build is reproducible
+        run: release/check-reproducible.sh
+
+      - name: Build
+        run: release/assemble.sh "${RUNNER_TEMP}/assets"
+
+      - name: Upload the assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/assets
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: release/github-release.sh "${TAG}" "${GITHUB_SHA}" "${PRERELEASE}" "${RUNNER_TEMP}/assets"
+
+  # The package archive holds the signing key and the bucket's credentials
+  # and publishes from this release's assets. This job starts its Publish
+  # workflow with a token of the dispatch App and waits for that run, so a
+  # failed publish fails the release here. Rerunning the job publishes again;
+  # whatever is published already with the same bytes is skipped.
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      # An unset secret or variable resolves to an empty string rather than
+      # failing, so it is checked here instead of failing inside the token
+      # action.
+      - name: Check the dispatch configuration
+        env:
+          PACKAGES_DISPATCH_APP_ID: ${{ vars.PACKAGES_DISPATCH_APP_ID }}
+          PACKAGES_DISPATCH_APP_PRIVATE_KEY: ${{ secrets.PACKAGES_DISPATCH_APP_PRIVATE_KEY }}
+          PACKAGES_PUBLISHER_REPOSITORY: ${{ vars.PACKAGES_PUBLISHER_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          missing=''
+          for key in PACKAGES_DISPATCH_APP_ID PACKAGES_DISPATCH_APP_PRIVATE_KEY PACKAGES_PUBLISHER_REPOSITORY; do
+            [ -n "${!key:-}" ] || missing="${missing} ${key}"
+          done
+          if [ -n "${missing}" ]; then
+            echo "::error::unset or empty:${missing}: the dispatch App's ID and the publisher's repository are repository variables, the App's private key a repository secret (README, Releasing)"
+            exit 1
+          fi
+
+      - name: Token for the publisher
+        id: token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ vars.PACKAGES_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.PACKAGES_DISPATCH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ vars.PACKAGES_PUBLISHER_REPOSITORY }}
+          # Only what dispatch.sh needs: starting Publish and watching its
+          # run, and reading the repository for this checkout.
+          permission-actions: write
+          permission-contents: read
+
+      - name: Checkout the publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/${{ vars.PACKAGES_PUBLISHER_REPOSITORY }}
+          token: ${{ steps.token.outputs.token }}
+          path: publisher
+          persist-credentials: false
+
+      - name: Publish to packages.origincloud.eu
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: ./publisher/scripts/dispatch.sh "${GITHUB_REPOSITORY}" "${TAG}"

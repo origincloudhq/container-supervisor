@@ -78,6 +78,70 @@ sudo ORIGIN_TEST_CONTAINERD_SOCKET=/run/containerd/containerd.sock \
   "$(command -v cargo)" test --test containerd -- --ignored
 ```
 
+CI runs the last three on every pull request and on `main`, and checks that the
+release build is reproducible (see [Releasing](#releasing)).
+
+## Releasing
+
+A release is a version tag, `vX.Y.Z` (or `vX.Y.Z-<suffix>` for a prerelease such
+as `v0.2.0-rc.1`, which is never the latest and doesn't enter the apt suite).
+It produces:
+
+- `origin-container-supervisor`, the static binary
+  (`x86_64-unknown-linux-musl`);
+- `origin-container-supervisor_<version>_amd64.deb`, the Debian 13 package: the
+  binary in `/usr/bin` and the systemd unit
+  `origin-container-supervisor.service` (after `network-online.target` and
+  `containerd.service`, `Restart=on-failure`, a stop timeout of 60 seconds,
+  longer than the container's 30-second grace period). The package does not
+  enable the unit; the container OS image does, with a systemd preset. A
+  prerelease's package version has its suffix behind `~`, so `0.2.0-rc.1` is
+  packaged as `0.2.0~rc.1`;
+- `SHA256SUMS` over both.
+
+They are attached to the GitHub release, and the package is published to
+`packages.origincloud.eu`, where the container OS image installs a pinned
+version of it.
+
+To make a release:
+
+1. Bump `version` in `Cargo.toml` (and `Cargo.lock`) in a pull request, and
+   merge it.
+2. Tag that commit of `main` and push the tag:
+   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+
+The [Release workflow](.github/workflows/release.yml) refuses a tag that isn't
+on `main` or whose version isn't `Cargo.toml`'s, builds twice and stops unless
+both builds are byte-identical, creates the release, and then starts the
+publication and waits for it. If only the publication failed, rerun that job:
+what was published already with the same bytes is skipped. A published version
+is immutable; a mistake is fixed in a new version.
+
+The build is reproducible: the toolchain and the dependencies are pinned
+(`rust-toolchain.toml`, `Cargo.lock`, `--locked`), paths are remapped,
+`SOURCE_DATE_EPOCH` is the commit's time, and the package has fixed modification
+times and root ownership. CI checks it on every pull request
+(`release/check-reproducible.sh`), and you can rebuild a release yourself and
+compare it with the published `SHA256SUMS`:
+
+```sh
+git checkout vX.Y.Z
+release/assemble.sh out   # needs protoc, and the musl target (rustup installs it from rust-toolchain.toml)
+cat out/SHA256SUMS
+```
+
+The publication needs, as repository settings (an organization owner sets them):
+
+- the variable `PACKAGES_DISPATCH_APP_ID` and the secret
+  `PACKAGES_DISPATCH_APP_PRIVATE_KEY`: the GitHub App that may start the
+  package archive's publish workflow, the same one the other Origin packages'
+  release workflows use;
+- the variable `PACKAGES_PUBLISHER_REPOSITORY`: the name, within this
+  organization, of the repository that publishes to `packages.origincloud.eu`;
+- an entry for `origincloudhq/container-supervisor` and the package
+  `origin-container-supervisor` in the publisher's list of producers, which
+  decides what a repository may publish.
+
 ## Security
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).

@@ -23,3 +23,12 @@ prost-types = "0.14.6"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# The release binary (release/build.sh): small, and the same bytes for the same
+# source. Debug info and symbols are left out; codegen-units = 1 and LTO make
+# the output independent of how the compiler schedules its work.
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+debug = false
