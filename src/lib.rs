@@ -1,0 +1,7 @@
+//! The container supervisor's parts. The binary, `origin-container-supervisor`,
+//! wires them together.
+
+pub mod clock;
+pub mod config;
+pub mod console;
+pub mod metadata;

@@ -1,0 +1,231 @@
+//! The metadata service client.
+//!
+//! [`MetadataClient::fetch_image_config`] gets a session token, reads
+//! `/origin/v1/image-config` with it and answers the body of the first `200`.
+//! It renews the token on `401` and retries everything else, connection
+//! errors included, with a bounded backoff and without end: the supervisor
+//! has nothing to do until it knows its block, and a `404` or a `503` is
+//! normal for a while after boot.
+//!
+//! What the customer needs to see is written to the console, but only once a
+//! condition has lasted, so a slow start does not fill a 115200-baud port.
+
+pub mod http;
+
+use std::time::Duration;
+
+use crate::clock::Clock;
+use crate::console::Console;
+use http::{Method, Request, Transport};
+
+const TOKEN_PATH: &str = "/latest/api/token";
+const CONFIG_PATH: &str = "/origin/v1/image-config";
+const TOKEN_TTL_HEADER: &str = "X-Origincloud-Metadata-Token-TTL-Seconds";
+const TOKEN_HEADER: &str = "X-Origincloud-Metadata-Token";
+/// The longest TTL the service grants.
+const TOKEN_TTL_SECONDS: u32 = 21_600;
+
+/// How long a missing block (`404`) is normal before it is worth a message.
+const NOT_FOUND_GRACE: Duration = Duration::from_secs(5 * 60);
+/// How long any other failure lasts before it is written to the console.
+const FAILURE_GRACE: Duration = Duration::from_secs(60);
+
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Doubling delays up to a cap.
+#[derive(Debug)]
+struct Backoff {
+    next: Duration,
+}
+
+impl Backoff {
+    fn new() -> Self {
+        Backoff {
+            next: BACKOFF_START,
+        }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next;
+        self.next = (self.next * 2).min(BACKOFF_MAX);
+        delay
+    }
+}
+
+/// What went wrong with one attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Failure {
+    /// No connection, or no complete answer.
+    Unreachable,
+    /// The service answered something other than `200`.
+    Status(u16),
+    /// A token or a body that cannot be used.
+    BadAnswer,
+}
+
+impl Failure {
+    fn grace(&self) -> Duration {
+        match self {
+            Failure::Status(404) => NOT_FOUND_GRACE,
+            _ => FAILURE_GRACE,
+        }
+    }
+
+    fn describe(&self, since: Duration) -> String {
+        let minutes = since.as_secs() / 60;
+        let how_long = if minutes >= 1 {
+            format!("{minutes} min")
+        } else {
+            format!("{} s", since.as_secs())
+        };
+        match self {
+            Failure::Status(404) => format!(
+                "the metadata service has no image config for this instance yet (404 for \
+                 {how_long}); is the instance launched with a container block? still trying"
+            ),
+            Failure::Status(status) => {
+                format!("the metadata service answers {status} (for {how_long}); still trying")
+            }
+            Failure::Unreachable => {
+                format!("the metadata service is not reachable (for {how_long}); still trying")
+            }
+            Failure::BadAnswer => format!(
+                "the metadata service sent an answer that cannot be used (for {how_long}); \
+                 still trying"
+            ),
+        }
+    }
+}
+
+/// A run of the same failure, and whether the console heard of it.
+struct Streak {
+    failure: Failure,
+    since: Duration,
+    reported: bool,
+}
+
+pub struct MetadataClient<'a, T, C> {
+    transport: T,
+    clock: C,
+    console: &'a Console,
+    token: Option<String>,
+}
+
+impl<'a, T: Transport, C: Clock> MetadataClient<'a, T, C> {
+    pub fn new(transport: T, clock: C, console: &'a Console) -> Self {
+        MetadataClient {
+            transport,
+            clock,
+            console,
+            token: None,
+        }
+    }
+
+    /// Reads the image config, retrying until the service answers `200`.
+    /// Returns the answer's body; [`crate::config::parse_image_config`]
+    /// reads it.
+    pub fn fetch_image_config(&mut self) -> Vec<u8> {
+        let mut backoff = Backoff::new();
+        let mut streak: Option<Streak> = None;
+        loop {
+            match self.attempt() {
+                Ok(body) => {
+                    if streak.as_ref().is_some_and(|s| s.reported) {
+                        self.console
+                            .supervisor("the metadata service answers again");
+                    }
+                    return body;
+                }
+                // The token expired or was never valid: get a new one. A
+                // token that has just been issued and is refused is a
+                // failure like any other, so it cannot spin.
+                Err(Attempt::TokenRefused { fresh: false }) => {
+                    self.token = None;
+                    continue;
+                }
+                Err(Attempt::TokenRefused { fresh: true }) => {
+                    self.token = None;
+                    self.note(&mut streak, Failure::Status(401));
+                }
+                Err(Attempt::Failed(failure)) => self.note(&mut streak, failure),
+            }
+            self.clock.sleep(backoff.next_delay());
+        }
+    }
+
+    /// One pass: token if there is none, then the config.
+    fn attempt(&mut self) -> Result<Vec<u8>, Attempt> {
+        let fresh = self.token.is_none();
+        if fresh {
+            self.token = Some(self.new_token()?);
+        }
+        let token = self.token.clone().unwrap_or_default();
+        let request = Request {
+            method: Method::Get,
+            path: CONFIG_PATH,
+            headers: vec![(TOKEN_HEADER, token)],
+        };
+        match self.transport.send(&request) {
+            Ok(response) if response.status == 200 => Ok(response.body),
+            Ok(response) if response.status == 401 => Err(Attempt::TokenRefused { fresh }),
+            Ok(response) => Err(Attempt::Failed(Failure::Status(response.status))),
+            Err(_) => Err(Attempt::Failed(Failure::Unreachable)),
+        }
+    }
+
+    fn new_token(&self) -> Result<String, Attempt> {
+        let request = Request {
+            method: Method::Put,
+            path: TOKEN_PATH,
+            headers: vec![(TOKEN_TTL_HEADER, TOKEN_TTL_SECONDS.to_string())],
+        };
+        let response = self
+            .transport
+            .send(&request)
+            .map_err(|_| Attempt::Failed(Failure::Unreachable))?;
+        if response.status != 200 {
+            return Err(Attempt::Failed(Failure::Status(response.status)));
+        }
+        let token = String::from_utf8(response.body)
+            .map(|body| body.trim().to_string())
+            .ok()
+            .filter(|token| !token.is_empty() && !token.contains(['\r', '\n']))
+            .ok_or(Attempt::Failed(Failure::BadAnswer))?;
+        Ok(token)
+    }
+
+    /// Records a failure and, once it has lasted past its grace period,
+    /// tells the console, once per run of the same failure.
+    fn note(&self, streak: &mut Option<Streak>, failure: Failure) {
+        let now = self.clock.now();
+        match streak {
+            Some(s) if s.failure == failure => {}
+            _ => {
+                *streak = Some(Streak {
+                    failure,
+                    since: now,
+                    reported: false,
+                })
+            }
+        }
+        if let Some(s) = streak {
+            let lasted = now.saturating_sub(s.since);
+            if !s.reported && lasted >= s.failure.grace() {
+                s.reported = true;
+                self.console.supervisor(&s.failure.describe(lasted));
+            }
+        }
+    }
+}
+
+enum Attempt {
+    /// `401` for the token in use; `fresh` when it was issued for this attempt.
+    TokenRefused {
+        fresh: bool,
+    },
+    Failed(Failure),
+}
+
+#[cfg(test)]
+mod tests;

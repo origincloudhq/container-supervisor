@@ -1,0 +1,810 @@
+//! The wire form of the metadata service's `image-config` answer, and its
+//! explicit parsing into the domain model.
+//!
+//! The answer is read from a [`serde_json::Value`] field by field instead of
+//! through derived deserialization: the errors then name a field (`files[2].mode`)
+//! and never repeat a value, so a refusal written to the console cannot leak
+//! what the block carried. A field the supervisor does not know is refused:
+//! running a container without something the block asked for would be worse
+//! than not running it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+use super::model::{
+    ContainerConfig, EnvValue, File, FileSource, ImageConfig, ImageRef, RestartPolicy, SecretRef,
+    User, VolumeMount,
+};
+
+/// The schema version this supervisor understands.
+pub const SUPPORTED_SCHEMA_VERSION: u64 = 1;
+
+const DEFAULT_RESTART_POLICY: RestartPolicy = RestartPolicy::Always;
+const DEFAULT_FILE_MODE: u32 = 0o444;
+
+const MAX_ARGV: usize = 64;
+const MAX_FILES: usize = 32;
+const MAX_VOLUME_MOUNTS: usize = 8;
+
+/// Why the supervisor does not start anything. Each is written to the
+/// console; none of them ends the process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The image family is not `imageFamilies/origin-linux-*-container`.
+    NotContainerFamily(String),
+    UnknownSchemaVersion(String),
+    /// A field of the block that a later version of the supervisor handles.
+    Unsupported {
+        field: String,
+    },
+    /// The answer or the block is malformed.
+    Invalid {
+        field: String,
+        reason: &'static str,
+    },
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::NotContainerFamily(family) => write!(
+                f,
+                "refusing to start: image family {family:?} is not a container OS family \
+                 (imageFamilies/origin-linux-*-container)"
+            ),
+            Refusal::UnknownSchemaVersion(version) => write!(
+                f,
+                "refusing to start: schema version {version} is not known to this supervisor \
+                 (it knows version {SUPPORTED_SCHEMA_VERSION}); the image needs a newer \
+                 supervisor"
+            ),
+            Refusal::Unsupported { field } => write!(
+                f,
+                "refusing to start: the block uses {field}, which this supervisor version does \
+                 not support yet"
+            ),
+            Refusal::Invalid { field, reason } => {
+                write!(
+                    f,
+                    "refusing to start: invalid image config: {field} {reason}"
+                )
+            }
+        }
+    }
+}
+
+fn invalid(field: impl Into<String>, reason: &'static str) -> Refusal {
+    Refusal::Invalid {
+        field: field.into(),
+        reason,
+    }
+}
+
+/// Whether `family` is `…/imageFamilies/origin-linux-<version>-container`.
+pub fn is_container_family(family: &str) -> bool {
+    let Some(name) = family.rsplit_once("/imageFamilies/").map(|(_, name)| name) else {
+        return false;
+    };
+    name.strip_prefix("origin-linux-")
+        .and_then(|rest| rest.strip_suffix("-container"))
+        .is_some_and(|version| {
+            !version.is_empty()
+                && version
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        })
+}
+
+/// Defaults the platform's `schema` carries for fields a block may leave
+/// out. They are read from the answer, so a platform that changes a default
+/// does not need a new supervisor; the values below are the fallback for an
+/// answer whose schema does not say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Defaults {
+    restart_policy: RestartPolicy,
+    file_mode: u32,
+}
+
+impl Defaults {
+    fn from_schema(schema: Option<&Value>) -> Result<Defaults, Refusal> {
+        let properties = schema.and_then(|schema| schema.pointer("/jsonSchema/properties"));
+        let mut defaults = Defaults {
+            restart_policy: DEFAULT_RESTART_POLICY,
+            file_mode: DEFAULT_FILE_MODE,
+        };
+        if let Some(value) = properties.and_then(|p| p.pointer("/restartPolicy/default")) {
+            defaults.restart_policy = value.as_str().and_then(restart_policy).ok_or_else(|| {
+                invalid("schema restartPolicy default", "is not a restart policy")
+            })?;
+        }
+        if let Some(value) =
+            properties.and_then(|p| p.pointer("/files/items/properties/mode/default"))
+        {
+            defaults.file_mode = value
+                .as_str()
+                .and_then(file_mode)
+                .ok_or_else(|| invalid("schema files[].mode default", "is not an octal mode"))?;
+        }
+        Ok(defaults)
+    }
+}
+
+/// Parses the body of a `200` answer from `/origin/v1/image-config`.
+pub fn parse_image_config(body: &[u8]) -> Result<ImageConfig, Refusal> {
+    let answer: Value =
+        serde_json::from_slice(body).map_err(|_| invalid("answer", "is not valid JSON"))?;
+    let root = Obj::new("answer", &answer)?;
+
+    // The family and the version decide how to read the rest, so they are
+    // checked first and alone.
+    let family = root.required_str("imageFamily")?;
+    if !is_container_family(family) {
+        return Err(Refusal::NotContainerFamily(family.to_string()));
+    }
+    let version = root.required("schemaVersion")?;
+    if version.as_u64() != Some(SUPPORTED_SCHEMA_VERSION) {
+        let shown = match version {
+            Value::Number(n) => n.to_string(),
+            _ => "(not a number)".to_string(),
+        };
+        return Err(Refusal::UnknownSchemaVersion(shown));
+    }
+
+    let defaults = Defaults::from_schema(root.get("schema"))?;
+    let config = root.required("config")?;
+    let container = parse_container(&Obj::new("config", config)?, defaults)?;
+    Ok(ImageConfig {
+        image_family: family.to_string(),
+        container,
+    })
+}
+
+fn parse_container(config: &Obj, defaults: Defaults) -> Result<ContainerConfig, Refusal> {
+    config.only(&[
+        "image",
+        "command",
+        "args",
+        "env",
+        "files",
+        "volumeMounts",
+        "workingDir",
+        "user",
+        "restartPolicy",
+        "registryCredentials",
+    ])?;
+
+    let image = parse_image_ref(config.required_str("image")?)
+        .ok_or_else(|| invalid(config.child("image"), "is not a valid image reference"))?;
+
+    let working_dir = config
+        .optional_str("workingDir")?
+        .map(|dir| absolute(&config.child("workingDir"), dir))
+        .transpose()?;
+    let user = config
+        .optional_str("user")?
+        .map(|user| parse_user(&config.child("user"), user))
+        .transpose()?;
+    let restart_policy = match config.optional_str("restartPolicy")? {
+        None => defaults.restart_policy,
+        Some(policy) => restart_policy(policy).ok_or_else(|| {
+            invalid(
+                config.child("restartPolicy"),
+                "must be ALWAYS, ON_FAILURE or NEVER",
+            )
+        })?,
+    };
+    let registry_credentials = config
+        .optional_str("registryCredentials")?
+        .map(SecretRef::new);
+
+    Ok(ContainerConfig {
+        image,
+        command: config.optional_strings("command", MAX_ARGV)?,
+        args: config.optional_strings("args", MAX_ARGV)?,
+        env: parse_env(config)?,
+        files: parse_files(config, defaults)?,
+        volume_mounts: parse_volume_mounts(config)?,
+        working_dir,
+        user,
+        restart_policy,
+        registry_credentials,
+    })
+}
+
+fn parse_env(config: &Obj) -> Result<BTreeMap<String, EnvValue>, Refusal> {
+    let Some(env) = config.optional_obj("env")? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (name, value) in env.map {
+        if !is_env_name(name) {
+            return Err(invalid(
+                "env",
+                "has a key that is not an environment variable name",
+            ));
+        }
+        let path = env.child(name);
+        let value = match value {
+            Value::String(plain) => EnvValue::Plain(plain.clone()),
+            Value::Object(_) => {
+                let secret = Obj::new(&path, value)?;
+                secret.only(&["secret"])?;
+                EnvValue::Secret(SecretRef::new(secret.required_str("secret")?))
+            }
+            _ => return Err(invalid(path, "must be a string or {\"secret\": …}")),
+        };
+        out.insert(name.clone(), value);
+    }
+    Ok(out)
+}
+
+fn parse_files(config: &Obj, defaults: Defaults) -> Result<Vec<File>, Refusal> {
+    let items = config.optional_objs("files", MAX_FILES)?;
+    let mut seen = BTreeSet::new();
+    let mut files = Vec::with_capacity(items.len());
+    for file in &items {
+        file.only(&["path", "mode", "content", "secret", "object"])?;
+        let path = absolute(&file.child("path"), file.required_str("path")?)?;
+        if !seen.insert(path.clone()) {
+            return Err(invalid(file.child("path"), "is used by another file"));
+        }
+        let mode = match file.optional_str("mode")? {
+            None => defaults.file_mode,
+            Some(mode) => file_mode(mode)
+                .ok_or_else(|| invalid(file.child("mode"), "must be an octal mode string"))?,
+        };
+        let source = match (
+            file.optional_str("content")?,
+            file.optional_str("secret")?,
+            file.optional_str("object")?,
+        ) {
+            (Some(content), None, None) => FileSource::Content(content.to_string()),
+            (None, Some(secret), None) => FileSource::Secret(SecretRef::new(secret)),
+            (None, None, Some(object)) => FileSource::Object(object.to_string()),
+            _ => {
+                return Err(invalid(
+                    file.path.clone(),
+                    "needs exactly one of content, secret, object",
+                ));
+            }
+        };
+        files.push(File { path, mode, source });
+    }
+    Ok(files)
+}
+
+fn parse_volume_mounts(config: &Obj) -> Result<Vec<VolumeMount>, Refusal> {
+    let items = config.optional_objs("volumeMounts", MAX_VOLUME_MOUNTS)?;
+    let mut seen = BTreeSet::new();
+    let mut mounts = Vec::with_capacity(items.len());
+    for mount in &items {
+        mount.only(&["volume", "mountPath", "readOnly"])?;
+        let mount_path = absolute(&mount.child("mountPath"), mount.required_str("mountPath")?)?;
+        if !seen.insert(mount_path.clone()) {
+            return Err(invalid(
+                mount.child("mountPath"),
+                "is used by another mount",
+            ));
+        }
+        let read_only = match mount.get("readOnly") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(invalid(mount.child("readOnly"), "must be a boolean")),
+        };
+        mounts.push(VolumeMount {
+            volume: mount.required_str("volume")?.to_string(),
+            mount_path,
+            read_only,
+        });
+    }
+    Ok(mounts)
+}
+
+fn restart_policy(value: &str) -> Option<RestartPolicy> {
+    match value {
+        "ALWAYS" => Some(RestartPolicy::Always),
+        "ON_FAILURE" => Some(RestartPolicy::OnFailure),
+        "NEVER" => Some(RestartPolicy::Never),
+        _ => None,
+    }
+}
+
+/// An octal permission string such as `0444` or `755`.
+fn file_mode(value: &str) -> Option<u32> {
+    if value.is_empty() || value.len() > 5 || !value.chars().all(|c| ('0'..='7').contains(&c)) {
+        return None;
+    }
+    u32::from_str_radix(value, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+}
+
+fn absolute(field: &str, path: &str) -> Result<String, Refusal> {
+    if path.starts_with('/') && !path.contains('\0') {
+        Ok(path.to_string())
+    } else {
+        Err(invalid(field, "must be an absolute path"))
+    }
+}
+
+fn parse_user(field: &str, value: &str) -> Result<User, Refusal> {
+    let bad = || invalid(field, "must be uid[:gid]");
+    let (uid, gid) = match value.split_once(':') {
+        Some((uid, gid)) => (uid, Some(gid)),
+        None => (value, None),
+    };
+    let number = |s: &str| {
+        (!s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    Ok(User {
+        uid: number(uid).ok_or_else(bad)?,
+        gid: gid.map(|gid| number(gid).ok_or_else(bad)).transpose()?,
+    })
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Parses `[registry/]repository[:tag][@sha256:digest]` as Docker does: the
+/// first path component is a registry only when it looks like a host.
+pub fn parse_image_ref(value: &str) -> Option<ImageRef> {
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (name, digest) = match value.split_once('@') {
+        Some((name, digest)) => {
+            let hex = digest.strip_prefix("sha256:")?;
+            if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            (name, Some(digest.to_string()))
+        }
+        None => (value, None),
+    };
+    let (path, tag) = match name.rsplit_once(':') {
+        // A colon before the last slash belongs to a registry's port.
+        Some((path, tag)) if !tag.contains('/') => {
+            let valid = !tag.is_empty()
+                && tag.len() <= 128
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+            if !valid {
+                return None;
+            }
+            (path, Some(tag.to_string()))
+        }
+        _ => (name, None),
+    };
+    let (registry, repository) = match path.split_once('/') {
+        Some((first, rest))
+            if first.contains('.') || first.contains(':') || first == "localhost" =>
+        {
+            (first.to_string(), rest.to_string())
+        }
+        Some(_) => ("docker.io".to_string(), path.to_string()),
+        None => ("docker.io".to_string(), format!("library/{path}")),
+    };
+    let repository_ok = !repository.is_empty()
+        && repository.split('/').all(|part| {
+            !part.is_empty()
+                && part.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+                })
+        });
+    if !repository_ok || registry.is_empty() {
+        return None;
+    }
+    Some(ImageRef {
+        registry,
+        repository,
+        tag,
+        digest,
+    })
+}
+
+/// A JSON object with the path it was found at, for error messages.
+struct Obj<'a> {
+    path: String,
+    map: &'a Map<String, Value>,
+}
+
+impl<'a> Obj<'a> {
+    fn new(path: &str, value: &'a Value) -> Result<Self, Refusal> {
+        match value {
+            Value::Object(map) => Ok(Obj {
+                path: path.to_string(),
+                map,
+            }),
+            _ => Err(invalid(path, "must be an object")),
+        }
+    }
+
+    fn child(&self, key: &str) -> String {
+        format!("{}.{key}", self.path)
+    }
+
+    /// Refuses a key other than `known`.
+    fn only(&self, known: &[&str]) -> Result<(), Refusal> {
+        for key in self.map.keys() {
+            if !known.contains(&key.as_str()) {
+                return Err(Refusal::Invalid {
+                    field: self.child(key),
+                    reason: "is not a field of schema version 1",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> Option<&'a Value> {
+        self.map.get(key).filter(|value| !value.is_null())
+    }
+
+    fn required(&self, key: &str) -> Result<&'a Value, Refusal> {
+        self.get(key)
+            .ok_or_else(|| invalid(self.child(key), "is required"))
+    }
+
+    fn required_str(&self, key: &str) -> Result<&'a str, Refusal> {
+        self.required(key)?
+            .as_str()
+            .ok_or_else(|| invalid(self.child(key), "must be a string"))
+    }
+
+    fn optional_str(&self, key: &str) -> Result<Option<&'a str>, Refusal> {
+        self.get(key)
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| invalid(self.child(key), "must be a string"))
+            })
+            .transpose()
+    }
+
+    fn optional_obj(&self, key: &str) -> Result<Option<Obj<'a>>, Refusal> {
+        self.get(key)
+            .map(|value| Obj::new(&self.child(key), value))
+            .transpose()
+    }
+
+    fn optional_strings(&self, key: &str, max: usize) -> Result<Option<Vec<String>>, Refusal> {
+        let Some(value) = self.get(key) else {
+            return Ok(None);
+        };
+        let items = value
+            .as_array()
+            .ok_or_else(|| invalid(self.child(key), "must be a list of strings"))?;
+        if items.len() > max {
+            return Err(invalid(self.child(key), "has too many entries"));
+        }
+        items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .map(Some)
+            .ok_or_else(|| invalid(self.child(key), "must be a list of strings"))
+    }
+
+    fn optional_objs(&self, key: &str, max: usize) -> Result<Vec<Obj<'a>>, Refusal> {
+        let Some(value) = self.get(key) else {
+            return Ok(Vec::new());
+        };
+        let items = value
+            .as_array()
+            .ok_or_else(|| invalid(self.child(key), "must be a list"))?;
+        if items.len() > max {
+            return Err(invalid(self.child(key), "has too many entries"));
+        }
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| Obj::new(&format!("{}[{i}]", self.child(key)), item))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const FAMILY: &str = "//compute.origincloudapis.eu/imageFamilies/origin-linux-13-container";
+
+    fn answer(config: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "imageFamily": FAMILY,
+            "schemaVersion": 1,
+            "config": config,
+            "schema": { "version": 1, "fields": [], "launchRules": {}, "jsonSchema": {} },
+        }))
+        .unwrap()
+    }
+
+    fn parse(config: Value) -> Result<ImageConfig, Refusal> {
+        parse_image_config(&answer(config))
+    }
+
+    #[test]
+    fn minimal_block_gets_the_defaults() {
+        let config = parse(json!({ "image": "docker.io/library/nginx:1.27" })).unwrap();
+        assert_eq!(config.image_family, FAMILY);
+        let c = config.container;
+        assert_eq!(c.image.registry, "docker.io");
+        assert_eq!(c.image.repository, "library/nginx");
+        assert_eq!(c.image.tag.as_deref(), Some("1.27"));
+        assert_eq!(c.restart_policy, RestartPolicy::Always);
+        assert!(c.command.is_none() && c.args.is_none() && c.working_dir.is_none());
+        assert!(c.env.is_empty() && c.files.is_empty() && c.volume_mounts.is_empty());
+    }
+
+    #[test]
+    fn full_block() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let c = parse(json!({
+            "image": format!("registry.example.com:5000/team/app@{digest}"),
+            "command": ["/bin/app"],
+            "args": ["--port", "8080"],
+            "env": { "MODE": "prod", "EMPTY": "" },
+            "files": [
+                { "path": "/etc/app.conf", "content": "x=1" },
+                { "path": "/run/script.sh", "mode": "0755", "content": "#!/bin/sh" },
+            ],
+            "volumeMounts": [
+                { "volume": "//pvs.origincloudapis.eu/projects/p/zones/z/volumes/vol-1",
+                  "mountPath": "/data" },
+                { "volume": "//pvs.origincloudapis.eu/projects/p/zones/z/volumes/vol-2",
+                  "mountPath": "/ro", "readOnly": true },
+            ],
+            "workingDir": "/srv",
+            "user": "1000:1001",
+            "restartPolicy": "ON_FAILURE",
+        }))
+        .unwrap()
+        .container;
+        assert_eq!(c.image.registry, "registry.example.com:5000");
+        assert_eq!(c.image.repository, "team/app");
+        assert_eq!(c.image.digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(c.command, Some(vec!["/bin/app".to_string()]));
+        assert_eq!(c.args.as_deref().map(<[String]>::len), Some(2));
+        assert_eq!(c.env["MODE"], EnvValue::Plain("prod".into()));
+        assert_eq!(c.files[0].mode, 0o444);
+        assert_eq!(c.files[1].mode, 0o755);
+        assert!(!c.volume_mounts[0].read_only && c.volume_mounts[1].read_only);
+        assert_eq!(c.working_dir.as_deref(), Some("/srv"));
+        assert_eq!(
+            c.user,
+            Some(User {
+                uid: 1000,
+                gid: Some(1001)
+            })
+        );
+        assert_eq!(c.restart_policy, RestartPolicy::OnFailure);
+        assert!(c.first_unsupported_field().is_none());
+    }
+
+    #[test]
+    fn defaults_come_from_the_schema_the_answer_carries() {
+        let body = serde_json::to_vec(&json!({
+            "imageFamily": FAMILY,
+            "schemaVersion": 1,
+            "config": { "image": "nginx", "files": [{ "path": "/a", "content": "" }] },
+            "schema": { "version": 1, "jsonSchema": { "properties": {
+                "restartPolicy": { "default": "NEVER" },
+                "files": { "items": { "properties": { "mode": { "default": "0600" } } } },
+            } } },
+        }))
+        .unwrap();
+        let c = parse_image_config(&body).unwrap().container;
+        assert_eq!(c.restart_policy, RestartPolicy::Never);
+        assert_eq!(c.files[0].mode, 0o600);
+    }
+
+    #[test]
+    fn a_nonsensical_schema_default_is_refused() {
+        let body = serde_json::to_vec(&json!({
+            "imageFamily": FAMILY, "schemaVersion": 1, "config": { "image": "nginx" },
+            "schema": { "jsonSchema": { "properties": { "restartPolicy": { "default": "SOMETIMES" } } } },
+        }))
+        .unwrap();
+        assert!(matches!(
+            parse_image_config(&body),
+            Err(Refusal::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn short_image_names_mean_docker_hub() {
+        let r = parse_image_ref("nginx").unwrap();
+        assert_eq!(
+            (r.registry.as_str(), r.repository.as_str()),
+            ("docker.io", "library/nginx")
+        );
+        let r = parse_image_ref("grafana/grafana:11").unwrap();
+        assert_eq!(
+            (r.registry.as_str(), r.repository.as_str()),
+            ("docker.io", "grafana/grafana")
+        );
+        let r = parse_image_ref("localhost/app").unwrap();
+        assert_eq!(r.registry, "localhost");
+        assert!(parse_image_ref("").is_none());
+        assert!(parse_image_ref("Nginx").is_none());
+        assert!(parse_image_ref("nginx@sha256:abc").is_none());
+        assert!(parse_image_ref("nginx:").is_none());
+    }
+
+    #[test]
+    fn only_container_families_are_accepted() {
+        for ok in [
+            "//compute.origincloudapis.eu/imageFamilies/origin-linux-13-container",
+            "projects/p/imageFamilies/origin-linux-13.1-container",
+        ] {
+            assert!(is_container_family(ok), "{ok}");
+        }
+        for bad in [
+            "//compute.origincloudapis.eu/imageFamilies/origin-linux-13",
+            "//compute.origincloudapis.eu/imageFamilies/origin-linux--container",
+            "//compute.origincloudapis.eu/imageFamilies/debian-13-container",
+            "origin-linux-13-container",
+            "",
+        ] {
+            assert!(!is_container_family(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_family_that_is_not_a_container_family_is_refused() {
+        let body = serde_json::to_vec(&json!({
+            "imageFamily": "//compute.origincloudapis.eu/imageFamilies/origin-linux-13",
+            "schemaVersion": 1, "config": { "image": "nginx" },
+        }))
+        .unwrap();
+        let refusal = parse_image_config(&body).unwrap_err();
+        assert!(matches!(refusal, Refusal::NotContainerFamily(_)));
+        assert!(refusal.to_string().contains("not a container OS family"));
+    }
+
+    #[test]
+    fn an_unknown_schema_version_is_refused_before_the_config_is_read() {
+        let body = serde_json::to_vec(&json!({
+            "imageFamily": FAMILY, "schemaVersion": 2, "config": "something new",
+        }))
+        .unwrap();
+        let refusal = parse_image_config(&body).unwrap_err();
+        assert_eq!(refusal, Refusal::UnknownSchemaVersion("2".into()));
+        assert!(refusal.to_string().contains("version 2"));
+    }
+
+    #[test]
+    fn malformed_answers_are_refused_with_the_field_named() {
+        let cases = [
+            (json!({}), "config.image"),
+            (json!({ "image": 5 }), "config.image"),
+            (json!({ "image": "nginx", "bogus": 1 }), "config.bogus"),
+            (
+                json!({ "image": "nginx", "restartPolicy": "SOMETIMES" }),
+                "config.restartPolicy",
+            ),
+            (
+                json!({ "image": "nginx", "workingDir": "srv" }),
+                "config.workingDir",
+            ),
+            (json!({ "image": "nginx", "user": "root" }), "config.user"),
+            (json!({ "image": "nginx", "args": ["a", 1] }), "config.args"),
+            (
+                json!({ "image": "nginx", "args": vec!["a"; 65] }),
+                "config.args",
+            ),
+            (json!({ "image": "nginx", "env": { "1BAD": "x" } }), "env"),
+            (
+                json!({ "image": "nginx", "env": { "A": 1 } }),
+                "config.env.A",
+            ),
+            (
+                json!({ "image": "nginx", "files": [{ "path": "/a", "mode": "0999", "content": "" }] }),
+                "config.files[0].mode",
+            ),
+            (
+                json!({ "image": "nginx", "files": [{ "path": "/a" }] }),
+                "config.files[0]",
+            ),
+            (
+                json!({ "image": "nginx", "files": [{ "path": "/a", "content": "", "secret": "s" }] }),
+                "config.files[0]",
+            ),
+            (
+                json!({ "image": "nginx", "files": [
+                    { "path": "/a", "content": "" }, { "path": "/a", "content": "" }] }),
+                "config.files[1].path",
+            ),
+            (
+                json!({ "image": "nginx", "volumeMounts": [
+                    { "volume": "v", "mountPath": "/d" }, { "volume": "w", "mountPath": "/d" }] }),
+                "config.volumeMounts[1].mountPath",
+            ),
+        ];
+        for (config, field) in cases {
+            match parse(config.clone()) {
+                Err(Refusal::Invalid { field: got, .. }) => {
+                    assert!(got.contains(field), "{config}: {got} does not name {field}");
+                }
+                other => panic!("{config}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            parse_image_config(b"not json"),
+            Err(Refusal::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn secrets_parse_but_are_refused_until_they_are_supported() {
+        let secret = "projects/p/secrets/s/versions/1";
+        let cases = [
+            (
+                json!({ "image": "nginx", "env": { "TOKEN": { "secret": secret } } }),
+                "env.TOKEN",
+            ),
+            (
+                json!({ "image": "nginx", "files": [{ "path": "/k", "secret": secret }] }),
+                "files[0]",
+            ),
+            (
+                json!({ "image": "nginx", "files": [{ "path": "/k", "object": "o" }] }),
+                "files[0]",
+            ),
+            (
+                json!({ "image": "nginx", "registryCredentials": secret }),
+                "registryCredentials",
+            ),
+        ];
+        for (config, field) in cases {
+            let parsed = parse(config).unwrap().container;
+            assert_eq!(parsed.first_unsupported_field().as_deref(), Some(field));
+            let message = Refusal::Unsupported {
+                field: field.into(),
+            }
+            .to_string();
+            assert!(message.contains(field) && !message.contains(secret));
+        }
+    }
+
+    #[test]
+    fn debug_and_messages_leave_secret_payloads_out() {
+        let secret = "projects/p/secrets/hunter2/versions/1";
+        let config = parse(json!({
+            "image": "nginx",
+            "env": { "TOKEN": { "secret": secret } },
+            "files": [{ "path": "/k", "secret": secret }, { "path": "/c", "content": "private text" }],
+            "registryCredentials": secret,
+        }))
+        .unwrap();
+        let debug = format!("{config:?} {:#?}", config.container);
+        assert!(
+            !debug.contains("hunter2") && !debug.contains(secret),
+            "{debug}"
+        );
+        assert!(!debug.contains("private text"), "{debug}");
+        assert!(debug.contains("<redacted>"));
+        let display = SecretRef::new(secret).to_string();
+        assert!(!display.contains("hunter2"));
+    }
+
+    #[test]
+    fn refusal_messages_do_not_repeat_values() {
+        let refusal = parse(json!({ "image": "nginx", "workingDir": "hunter2" })).unwrap_err();
+        assert!(!refusal.to_string().contains("hunter2"));
+        let refusal =
+            parse(json!({ "image": "nginx", "env": { "A": { "secret": 7 } } })).unwrap_err();
+        assert!(matches!(refusal, Refusal::Invalid { .. }));
+    }
+}
