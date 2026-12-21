@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::sync::Arc;
@@ -128,6 +129,13 @@ fn runs_the_container_by_tag_and_by_digest() {
     // A volume, as the volumes part leaves it.
     fs::create_dir_all(paths.volumes.join("vol-test")).unwrap();
     fs::write(paths.volumes.join("vol-test/hello"), "from the volume\n").unwrap();
+    // Writable by anyone, so that only the read-only mount refuses a write:
+    // the permission check comes before it.
+    fs::set_permissions(
+        paths.volumes.join("vol-test/hello"),
+        fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
 
     let by_tag = pull(
         &image_ref(Some(TAG), None),
