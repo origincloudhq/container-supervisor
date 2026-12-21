@@ -82,3 +82,29 @@ jobs:
       - name: containerd's log
         if: failure()
         run: sudo cat /run/origin-test/containerd.log
+
+  # Two builds of one commit, the second from another path, give byte-identical
+  # binaries and packages (release/check-reproducible.sh), and the release
+  # scripts are clean.
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: rustup toolchain install
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Shell scripts
+        run: shellcheck release/*.sh
+
+      - name: Release version of Cargo.toml
+        run: release/version.sh "v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+
+      - name: Reproducible build
+        run: release/check-reproducible.sh
