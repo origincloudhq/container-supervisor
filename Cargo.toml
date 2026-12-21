@@ -1,0 +1,12 @@
+[package]
+name = "origin-container-supervisor"
+version = "0.1.0"
+edition = "2024"
+description = "Runs the one container of an Origin Cloud container OS instance"
+license = "Apache-2.0"
+repository = "https://github.com/origincloudhq/container-supervisor"
+publish = false
+
+[[bin]]
+name = "origin-container-supervisor"
+path = "src/main.rs"
