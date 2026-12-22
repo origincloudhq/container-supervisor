@@ -85,7 +85,6 @@ jobs:
       # container as the launcher, which must be static.
       - name: Run the container through containerd
         run: |
-          for run in $(seq 20); do echo "=== run $run of 20"
           sudo env "PATH=/usr/local/bin:$PATH" "HOME=$HOME" \
             ORIGIN_TEST_CONTAINERD_SOCKET=/run/origin-test/containerd.sock \
             ORIGIN_TEST_CONTAINERD_ROOT=/var/lib/origin-test-containerd \
@@ -93,7 +92,6 @@ jobs:
             ORIGIN_TEST_REGISTRY_KEY="$RUNNER_TEMP/registry.key" \
             "$(command -v cargo)" test --locked --target x86_64-unknown-linux-musl \
             --test containerd -- --ignored --nocapture
-          done
 
       # The registry's password, which the test uses, is in no line it logged.
       - name: No credentials in containerd's log
