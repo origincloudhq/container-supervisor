@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use origin_container_supervisor::clock::SystemClock;
-use origin_container_supervisor::config::{ImageConfig, Refusal, parse_image_config};
+use origin_container_supervisor::config::parse_image_config;
 use origin_container_supervisor::console::Console;
 use origin_container_supervisor::image::containerd::{ContainerdPuller, SOCKET};
+use origin_container_supervisor::image::credentials::BlockCredentials;
 use origin_container_supervisor::image::ensure_image;
 use origin_container_supervisor::image::record::{DigestRecord, STATE_DIR};
 use origin_container_supervisor::launch;
@@ -82,7 +83,7 @@ fn run() -> ExitCode {
     )
     .fetch_image_config();
 
-    match load(&body) {
+    match parse_image_config(&body) {
         Ok(config) => {
             console.supervisor(&format!(
                 "image config for {}: image {}/{}, restart policy {}",
@@ -110,10 +111,15 @@ fn run() -> ExitCode {
                     park(&console)
                 }
             };
+            let sources = Arc::new(Sources::platform());
             // Does not return before the image is in the content store.
             let image = ensure_image(
                 &config.container.image,
                 &mut puller,
+                &BlockCredentials {
+                    fetcher: &sources.secrets,
+                    reference: config.container.registry_credentials.as_ref(),
+                },
                 &DigestRecord::new(STATE_DIR),
                 &clock,
                 &console,
@@ -127,7 +133,6 @@ fn run() -> ExitCode {
             };
             let sink = Arc::new(JournalAndConsole::new(journal, console.clone()));
             let paths = RunPaths::default();
-            let sources = Arc::new(Sources::platform());
             supervise(
                 config.container.restart_policy,
                 || {
@@ -157,14 +162,6 @@ fn run() -> ExitCode {
             park(&console)
         }
     }
-}
-
-fn load(body: &[u8]) -> Result<ImageConfig, Refusal> {
-    let config = parse_image_config(body)?;
-    if let Some(field) = config.container.first_unsupported_field() {
-        return Err(Refusal::Unsupported { field });
-    }
-    Ok(config)
 }
 
 /// Waits for the service to be stopped.

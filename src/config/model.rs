@@ -226,14 +226,3 @@ pub struct ImageConfig {
     pub image_family: String,
     pub container: ContainerConfig,
 }
-
-impl ContainerConfig {
-    /// The first field this version of the supervisor cannot honour yet:
-    /// `registryCredentials`. A block that uses it is refused, not run with
-    /// the field ignored.
-    pub fn first_unsupported_field(&self) -> Option<String> {
-        self.registry_credentials
-            .is_some()
-            .then(|| "registryCredentials".to_string())
-    }
-}

@@ -54,6 +54,8 @@ fn digest(byte: &str) -> String {
 struct FakePuller {
     script: VecDeque<Result<String, PullError>>,
     pulled: Vec<String>,
+    /// The credentials each pull was given.
+    credentials: Vec<Option<Credential>>,
 }
 
 impl FakePuller {
@@ -61,12 +63,18 @@ impl FakePuller {
         FakePuller {
             script: script.into(),
             pulled: Vec::new(),
+            credentials: Vec::new(),
         }
     }
 }
 
 impl ImagePuller for FakePuller {
-    fn pull(&mut self, reference: &Reference) -> Result<String, PullError> {
+    fn pull(
+        &mut self,
+        reference: &Reference,
+        credential: Option<&Credential>,
+    ) -> Result<String, PullError> {
+        self.credentials.push(credential.cloned());
         self.pulled.push(reference.to_string());
         self.script.pop_front().expect("more pulls than scripted")
     }
@@ -82,6 +90,40 @@ fn image(value: &str) -> ImageRef {
     parse_image_ref(value).unwrap()
 }
 
+/// A block without `registryCredentials`.
+struct NoCredentials;
+
+impl CredentialSource for NoCredentials {
+    fn lookup(&self, _: &str) -> Result<Lookup, String> {
+        Ok(Lookup::Anonymous)
+    }
+}
+
+/// Answers from a script and remembers the registries it was asked for.
+struct FakeCredentials {
+    script: RefCell<VecDeque<Result<Lookup, String>>>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl FakeCredentials {
+    fn new(script: Vec<Result<Lookup, String>>) -> Self {
+        FakeCredentials {
+            script: RefCell::new(script.into()),
+            asked: RefCell::default(),
+        }
+    }
+}
+
+impl CredentialSource for FakeCredentials {
+    fn lookup(&self, registry: &str) -> Result<Lookup, String> {
+        self.asked.borrow_mut().push(registry.to_string());
+        self.script
+            .borrow_mut()
+            .pop_front()
+            .expect("more lookups than scripted")
+    }
+}
+
 fn run(
     value: &str,
     puller: &mut FakePuller,
@@ -92,6 +134,7 @@ fn run(
     ensure_image(
         &image(value),
         puller,
+        &NoCredentials,
         &DigestRecord::new(dir),
         clock,
         console,
@@ -294,5 +337,97 @@ fn an_unreadable_record_is_resolved_again_and_replaced() {
             .read("docker.io/acme/app:v1")
             .unwrap(),
         Recorded::Digest(digest("ab"))
+    );
+}
+
+fn run_with(
+    credentials: &FakeCredentials,
+    puller: &mut FakePuller,
+    dir: &PathBuf,
+    clock: &FakeClock,
+    console: &Console,
+) -> PinnedImage {
+    ensure_image(
+        &image("registry.example.com/app:v1"),
+        puller,
+        credentials,
+        &DigestRecord::new(dir),
+        clock,
+        console,
+    )
+}
+
+const PASSWORD: &str = "origin-registry-password-7f3a";
+
+fn found(password: &str) -> Result<Lookup, String> {
+    Ok(Lookup::Found(Credential::new("alice", password)))
+}
+
+#[test]
+fn credentials_are_looked_up_again_for_each_pull_and_retry() {
+    let dir = scratch("credentials");
+    let (clock, console) = (FakeClock::default(), console());
+    let credentials = FakeCredentials::new(vec![
+        Err("registryCredentials: cannot fetch the secret: not yet".to_string()),
+        found("wrong"),
+        found(PASSWORD),
+        found(PASSWORD),
+    ]);
+    let mut puller = FakePuller::new(vec![
+        Err(PullError::new("401 Unauthorized")),
+        Ok(digest("ab")),
+        Ok(digest("ab")),
+    ]);
+    run_with(&credentials, &mut puller, &dir, &clock, &console);
+    assert_eq!(*credentials.asked.borrow(), ["registry.example.com"; 4]);
+    // No pull without the credentials the block asks for.
+    let passwords: Vec<_> = puller
+        .credentials
+        .iter()
+        .map(|c| c.as_ref().expect("credentials").password())
+        .collect();
+    assert_eq!(passwords, ["wrong", PASSWORD, PASSWORD]);
+    assert_eq!(clock.sleeps.borrow().len(), 2);
+    let text = console_text(&console);
+    assert!(
+        text.contains("failed: registryCredentials: cannot fetch the secret: not yet"),
+        "{text}"
+    );
+    assert!(text.contains("401 Unauthorized"), "{text}");
+    assert!(!text.contains(PASSWORD), "{text}");
+}
+
+#[test]
+fn an_error_that_repeats_the_credentials_reaches_the_console_without_them() {
+    let dir = scratch("echo");
+    let (clock, console) = (FakeClock::default(), console());
+    let credentials = FakeCredentials::new((0..3).map(|_| found(PASSWORD)).collect());
+    // `alice:<PASSWORD>` as basic authentication sends it.
+    let basic = "YWxpY2U6b3JpZ2luLXJlZ2lzdHJ5LXBhc3N3b3JkLTdmM2E=";
+    let mut puller = FakePuller::new(vec![
+        Err(PullError::new(format!(
+            "denied: {PASSWORD}, Authorization: Basic {basic}"
+        ))),
+        Ok(digest("ab")),
+        Ok(digest("ab")),
+    ]);
+    run_with(&credentials, &mut puller, &dir, &clock, &console);
+    let text = console_text(&console);
+    assert!(text.contains("denied: <redacted>"), "{text}");
+    assert!(!text.contains(PASSWORD) && !text.contains(basic), "{text}");
+}
+
+#[test]
+fn without_an_entry_the_registry_is_named_and_the_pull_is_anonymous() {
+    let dir = scratch("no-entry");
+    let (clock, console) = (FakeClock::default(), console());
+    let credentials = FakeCredentials::new(vec![Ok(Lookup::NoEntry), Ok(Lookup::NoEntry)]);
+    let mut puller = FakePuller::new(vec![Ok(digest("ab")), Ok(digest("ab"))]);
+    run_with(&credentials, &mut puller, &dir, &clock, &console);
+    assert_eq!(puller.credentials, [None, None]);
+    let text = console_text(&console);
+    assert!(
+        text.contains("registryCredentials has no entry for registry.example.com"),
+        "{text}"
     );
 }

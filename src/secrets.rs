@@ -1,5 +1,6 @@
-//! The block's secrets: the secret `env` values and `files`, fetched with
-//! the credentials of the instance's service account.
+//! The block's secrets: the secret `env` values and `files`, and the
+//! registry's credentials, fetched with the credentials of the instance's
+//! service account.
 //!
 //! Every start of the container asks the metadata service for an access
 //! token and Secret Manager for each reference again, so `latest` picks up a
@@ -140,6 +141,12 @@ impl SecretFetcher {
             secrets.files.push((index, payload));
         }
         Ok(secrets)
+    }
+
+    /// The value of one secret, with a token of its own. `field` is what an
+    /// error names.
+    pub fn fetch_one(&self, field: &str, reference: &SecretRef) -> Result<Payload, FetchError> {
+        self.access(field, reference, &mut None)
     }
 
     /// `AccessSecretVersion`, with the token of this start: it is asked for

@@ -35,10 +35,6 @@ pub enum Refusal {
     /// The image family is not `imageFamilies/origin-linux-*-container`.
     NotContainerFamily(String),
     UnknownSchemaVersion(String),
-    /// A field of the block that a later version of the supervisor handles.
-    Unsupported {
-        field: String,
-    },
     /// The answer or the block is malformed.
     Invalid {
         field: String,
@@ -59,11 +55,6 @@ impl fmt::Display for Refusal {
                 "refusing to start: schema version {version} is not known to this supervisor \
                  (it knows version {SUPPORTED_SCHEMA_VERSION}); the image needs a newer \
                  supervisor"
-            ),
-            Refusal::Unsupported { field } => write!(
-                f,
-                "refusing to start: the block uses {field}, which this supervisor version does \
-                 not support yet"
             ),
             Refusal::Invalid { field, reason } => {
                 write!(
@@ -197,7 +188,8 @@ fn parse_container(config: &Obj, defaults: Defaults) -> Result<ContainerConfig, 
     };
     let registry_credentials = config
         .optional_str("registryCredentials")?
-        .map(SecretRef::new);
+        .map(|reference| secret_version(&config.child("registryCredentials"), reference))
+        .transpose()?;
 
     Ok(ContainerConfig {
         image,
@@ -297,8 +289,8 @@ fn parse_object(object: &Obj) -> Result<ObjectRef, Refusal> {
     })
 }
 
-/// A `secret` of `env` or `files`: nothing but a secret version's full name
-/// is ever asked for.
+/// A `secret` of `env` or `files`, or `registryCredentials`: nothing but a
+/// secret version's full name is ever asked for.
 fn secret_version(field: &str, value: &str) -> Result<SecretRef, Refusal> {
     let reference = SecretRef::new(value);
     match reference.version_path() {
@@ -625,7 +617,6 @@ mod tests {
             })
         );
         assert_eq!(c.restart_policy, RestartPolicy::OnFailure);
-        assert!(c.first_unsupported_field().is_none());
     }
 
     #[test]
@@ -786,30 +777,14 @@ mod tests {
         "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/hunter2/versions/1";
 
     #[test]
-    fn secrets_are_parsed_and_supported() {
+    fn secrets_are_parsed() {
         let latest = SECRET.replace("versions/1", "versions/latest");
-        let parsed = parse(json!({
+        parse(json!({
             "image": "nginx",
             "env": { "TOKEN": { "secret": SECRET } },
             "files": [{ "path": "/k", "secret": latest }],
         }))
-        .unwrap()
-        .container;
-        assert_eq!(parsed.first_unsupported_field(), None);
-    }
-
-    #[test]
-    fn registry_credentials_parse_but_are_refused() {
-        let parsed = parse(json!({ "image": "nginx", "registryCredentials": SECRET }))
-            .unwrap()
-            .container;
-        let field = "registryCredentials";
-        assert_eq!(parsed.first_unsupported_field().as_deref(), Some(field));
-        let message = Refusal::Unsupported {
-            field: field.into(),
-        }
-        .to_string();
-        assert!(message.contains(field) && !message.contains(SECRET));
+        .unwrap();
     }
 
     const BUCKET: &str = "//objectstorage.origincloudapis.eu/projects/p-1/regions/eu-central1/\
@@ -820,12 +795,11 @@ mod tests {
     }
 
     #[test]
-    fn an_object_is_a_bucket_and_a_key_and_is_supported() {
+    fn an_object_is_a_bucket_and_a_key() {
         let key = "a dir//../b+%ü.conf";
         let parsed = with_object(json!({ "bucket": BUCKET, "key": key }))
             .unwrap()
             .container;
-        assert_eq!(parsed.first_unsupported_field(), None);
         let FileSource::Object(object) = &parsed.files[0].source else {
             panic!("{parsed:?}");
         };
@@ -904,6 +878,10 @@ mod tests {
                 (
                     json!({ "image": "nginx", "files": [{ "path": "/k", "secret": reference }] }),
                     "config.files[0].secret",
+                ),
+                (
+                    json!({ "image": "nginx", "registryCredentials": reference }),
+                    "config.registryCredentials",
                 ),
             ] {
                 let refusal = parse(config).unwrap_err();

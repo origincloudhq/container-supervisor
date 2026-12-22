@@ -13,8 +13,13 @@
 //! that is down or an image that does not exist is written to the console
 //! and tried again with a backoff, because there is nothing else to do
 //! without the image.
+//!
+//! A private registry's [`credentials`] are looked up anew before every pull
+//! and dropped when it ends, so a corrected secret takes effect at the next
+//! retry.
 
 pub mod containerd;
+pub mod credentials;
 pub mod record;
 pub mod reference;
 
@@ -22,6 +27,7 @@ use crate::backoff::Backoff;
 use crate::clock::Clock;
 use crate::config::model::ImageRef;
 use crate::console::Console;
+use credentials::{Credential, CredentialSource, Lookup};
 use record::{DigestRecord, Recorded, is_digest};
 use reference::{Reference, Selector};
 use std::fmt;
@@ -48,8 +54,13 @@ impl std::error::Error for PullError {}
 pub trait ImagePuller {
     /// Pulls `reference` for the host's platform and answers the digest it
     /// resolved to: the one of the image's manifest or index, as the
-    /// registry served it.
-    fn pull(&mut self, reference: &Reference) -> Result<String, PullError>;
+    /// registry served it. `credential` is for the reference's registry, for
+    /// this pull only.
+    fn pull(
+        &mut self,
+        reference: &Reference,
+        credential: Option<&Credential>,
+    ) -> Result<String, PullError>;
 }
 
 /// An image in the content store, by the digest it is pinned to.
@@ -67,6 +78,7 @@ pub struct PinnedImage {
 pub fn ensure_image(
     image: &ImageRef,
     puller: &mut impl ImagePuller,
+    credentials: &impl CredentialSource,
     record: &DigestRecord,
     clock: &impl Clock,
     console: &Console,
@@ -83,7 +95,7 @@ pub fn ensure_image(
     };
 
     let pinned = loop {
-        match pin(&requested, puller, record, console) {
+        match pin(&requested, puller, credentials, record, console) {
             Ok(pinned) => break pinned,
             Err(failure) => retry(&failure.what, &failure.error),
         }
@@ -91,7 +103,7 @@ pub fn ensure_image(
 
     console.supervisor(&format!("pulling image {pinned}"));
     loop {
-        match puller.pull(&pinned) {
+        match pull(&pinned, puller, credentials, console) {
             Ok(digest) if Some(digest.as_str()) == pinned.digest() => break,
             Ok(digest) => retry(
                 &format!("pull of image {pinned}"),
@@ -112,11 +124,41 @@ struct PinFailure {
     error: String,
 }
 
+/// One pull, with the credentials looked up for it.
+fn pull(
+    reference: &Reference,
+    puller: &mut impl ImagePuller,
+    credentials: &impl CredentialSource,
+    console: &Console,
+) -> Result<String, PullError> {
+    let credential = match credentials
+        .lookup(&reference.registry)
+        .map_err(PullError::new)?
+    {
+        Lookup::Anonymous => None,
+        Lookup::NoEntry => {
+            console.supervisor(&format!(
+                "registryCredentials has no entry for {}; pulling without credentials",
+                reference.registry
+            ));
+            None
+        }
+        Lookup::Found(credential) => Some(credential),
+    };
+    puller
+        .pull(reference, credential.as_ref())
+        .map_err(|error| match &credential {
+            Some(credential) => PullError::new(credential.redact(&error.0)),
+            None => error,
+        })
+}
+
 /// The reference pinned to a digest: the one given, the one recorded, or the
 /// tag's resolution, which is recorded first.
 fn pin(
     requested: &Reference,
     puller: &mut impl ImagePuller,
+    credentials: &impl CredentialSource,
     record: &DigestRecord,
     console: &Console,
 ) -> Result<Reference, PinFailure> {
@@ -147,7 +189,7 @@ fn pin(
     console.supervisor(&format!(
         "resolving {requested}: it is pinned to one digest for this instance"
     ));
-    let digest = puller.pull(requested).map_err(|error| PinFailure {
+    let digest = pull(requested, puller, credentials, console).map_err(|error| PinFailure {
         what: format!("pull of image {requested}"),
         error: error.to_string(),
     })?;
