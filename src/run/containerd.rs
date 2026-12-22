@@ -24,6 +24,9 @@ use super::image_config::{Document, ImageSettings, parse_document, parse_setting
 use crate::image::containerd::{NAMESPACE, SNAPSHOTTER, oci_architecture};
 
 const RUNTIME: &str = "io.containerd.runc.v2";
+/// The label that makes containerd's garbage collector keep an object that
+/// nothing else refers to.
+const GC_ROOT: &str = "containerd.io/gc.root";
 const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 /// An image's manifest and config are small; this is a bound, not a size.
 const MAX_BLOB: usize = 4 << 20;
@@ -180,6 +183,10 @@ impl Containerd {
 
     /// A writable snapshot on top of the image's layers: the container's
     /// file system, and the mounts that make it visible.
+    ///
+    /// Until [`Self::create_container`] nothing refers to it, and containerd
+    /// collects garbage whenever something was deleted, so it is made a root
+    /// of its own. [`Self::remove_previous`] removes it.
     pub async fn prepare_snapshot(&self, key: &str, parent: &str) -> Result<Vec<Mount>, RunError> {
         let response = SnapshotsClient::new(self.channel.clone())
             .prepare(with_namespace!(
@@ -187,7 +194,7 @@ impl Containerd {
                     snapshotter: SNAPSHOTTER.to_string(),
                     key: key.to_string(),
                     parent: parent.to_string(),
-                    labels: Default::default(),
+                    labels: [(GC_ROOT.to_string(), "true".to_string())].into(),
                 },
                 NAMESPACE
             ))

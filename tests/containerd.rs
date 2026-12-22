@@ -17,6 +17,8 @@
 //! The private registry is the test's own ([`registry`]), with a certificate
 //! containerd trusts.
 
+#[path = "support/garbage.rs"]
+mod garbage;
 #[path = "support/registry.rs"]
 mod registry;
 
@@ -47,6 +49,7 @@ use origin_container_supervisor::image::reference::{Reference, Selector};
 use origin_container_supervisor::image::{ImagePuller, PinnedImage, ensure_image};
 use origin_container_supervisor::metadata::http::{Method, Request, Response, Transport};
 use origin_container_supervisor::objects::ObjectFetcher;
+use origin_container_supervisor::run::containerd::Containerd;
 use origin_container_supervisor::run::output::{Journal, JournalAndConsole};
 use origin_container_supervisor::run::{RunError, RunPaths, Sources, run_container};
 use origin_container_supervisor::secrets::SecretFetcher;
@@ -589,6 +592,33 @@ fn runs_the_container_with_an_object_file() {
         error,
         "files[0].object: cannot fetch the object: S3 answers 404 NoSuchKey"
     );
+}
+
+/// A start's snapshot has no container yet when it is prepared, and the
+/// deletions before it (the earlier start's, the pull's lease) have containerd
+/// collect garbage at any moment.
+#[test]
+#[ignore = "needs containerd"]
+fn keeps_a_prepared_snapshot_through_a_garbage_collection() {
+    // The others search containerd's root, which this changes.
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let containerd = Containerd::connect(Path::new(&socket())).await.unwrap();
+        // Not the container's id, and on no image: none is needed.
+        let key = format!("origin-gc-test-{}", std::process::id());
+        containerd.prepare_snapshot(&key, "").await.unwrap();
+
+        garbage::collect(&socket()).await;
+
+        garbage::assert_snapshot(&socket(), &key).await;
+        containerd.remove_previous(&key).await.unwrap();
+    });
 }
 
 /// Secret Manager with a Docker config for `host`, a new one at each access:
