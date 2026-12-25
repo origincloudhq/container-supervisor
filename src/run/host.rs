@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use containerd_client::types::Mount;
@@ -69,12 +69,87 @@ pub fn hostname() -> String {
     String::from_utf8_lossy(&buffer[..end]).into_owned()
 }
 
+/// The options of one `mount(8)` call, and the directory it runs in.
+struct MountOptions {
+    options: String,
+    dir: Option<PathBuf>,
+}
+
+/// `mount(2)` takes one page of options, the final NUL included, and cuts off
+/// the rest without an error.
+fn page_size() -> io::Result<usize> {
+    // SAFETY: sysconf only reads a value of the system.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size).map_err(|_| io::Error::last_os_error())
+}
+
+/// Joins `options`. When they do not fit in `limit` bytes, the overlay's lower
+/// directories, one per layer of the image, are named relative to the
+/// directory they are all in, as containerd does for the container's own
+/// mount.
+fn fit_options(options: &[&str], limit: usize) -> io::Result<MountOptions> {
+    let joined = options.join(",");
+    if joined.len() < limit {
+        return Ok(MountOptions {
+            options: joined,
+            dir: None,
+        });
+    }
+    let too_long = || {
+        io::Error::other("the mount's options do not fit in a page: the image has too many layers")
+    };
+    let lower: Vec<&Path> = options
+        .iter()
+        .find_map(|option| option.strip_prefix("lowerdir="))
+        .ok_or_else(too_long)?
+        .split(':')
+        .map(Path::new)
+        .collect();
+    let dir = lower
+        .first()
+        .and_then(|first| {
+            first
+                .ancestors()
+                .skip(1)
+                .find(|dir| lower.iter().all(|path| path.starts_with(dir)))
+        })
+        .ok_or_else(too_long)?;
+    let relative: Vec<String> = lower
+        .iter()
+        .filter_map(|path| path.strip_prefix(dir).ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let lowerdir = format!("lowerdir={}", relative.join(":"));
+    let shortened = options
+        .iter()
+        .map(|&option| {
+            if option.starts_with("lowerdir=") {
+                lowerdir.as_str()
+            } else {
+                option
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    if shortened.len() < limit {
+        Ok(MountOptions {
+            options: shortened,
+            dir: Some(dir.to_path_buf()),
+        })
+    } else {
+        Err(too_long())
+    }
+}
+
 /// Mounts a snapshot's mounts read-only at `target`, in order.
 fn mount_snapshot(mounts: &[Mount], target: &Path) -> io::Result<()> {
     for mount in mounts {
         let mut options: Vec<&str> = mount.options.iter().map(String::as_str).collect();
         options.push("ro");
         let mut command = Command::new("mount");
+        // util-linux otherwise hands each option to `fsconfig(2)`, which takes
+        // 256 bytes for a value: `lowerdir=` with four layers is longer.
+        command.env("LIBMOUNT_FORCE_MOUNT2", "always");
         if mount.r#type == "bind" {
             if !options.iter().any(|o| *o == "bind" || *o == "rbind") {
                 options.push("bind");
@@ -82,8 +157,12 @@ fn mount_snapshot(mounts: &[Mount], target: &Path) -> io::Result<()> {
         } else {
             command.args(["-t", &mount.r#type]);
         }
+        let fitted = fit_options(&options, page_size()?)?;
+        if let Some(dir) = &fitted.dir {
+            command.current_dir(dir);
+        }
         command
-            .args(["-o", &options.join(",")])
+            .args(["-o", &fitted.options])
             .arg(&mount.source)
             .arg(target);
         run(&mut command, "mount")?;
@@ -133,6 +212,56 @@ mod tests {
     #[test]
     fn the_hostname_is_not_empty() {
         assert!(!hostname().is_empty());
+    }
+
+    /// The options containerd gives for an image of `layers` layers.
+    fn overlay(layers: usize) -> Vec<String> {
+        let snapshots = "/var/lib/containerd/snapshots";
+        let lower: Vec<String> = (1..=layers)
+            .map(|layer| format!("{snapshots}/{layer}/fs"))
+            .collect();
+        vec![
+            format!("upperdir={snapshots}/900/fs"),
+            format!("lowerdir={}", lower.join(":")),
+        ]
+    }
+
+    fn fit(options: &[String], limit: usize) -> io::Result<MountOptions> {
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        fit_options(&options, limit)
+    }
+
+    #[test]
+    fn options_that_fit_are_left_as_they_are() {
+        let options = overlay(4);
+        let fitted = fit(&options, 4096).unwrap();
+        assert_eq!(fitted.options, options.join(","));
+        assert_eq!(fitted.dir, None);
+    }
+
+    #[test]
+    fn lower_directories_beyond_a_page_are_named_from_their_parent() {
+        let fitted = fit(&overlay(200), 4096).unwrap();
+        assert!(fitted.options.len() < 4096);
+        assert_eq!(
+            fitted.dir.as_deref(),
+            Some(Path::new("/var/lib/containerd/snapshots"))
+        );
+        // Only the lower directories change.
+        assert!(
+            fitted
+                .options
+                .starts_with("upperdir=/var/lib/containerd/snapshots/900/fs,lowerdir=1/fs:2/fs:"),
+            "{}",
+            fitted.options
+        );
+        assert!(fitted.options.ends_with(":200/fs"), "{}", fitted.options);
+    }
+
+    #[test]
+    fn options_that_cannot_fit_are_refused_rather_than_cut() {
+        assert!(fit(&overlay(2000), 4096).is_err());
+        assert!(fit(&["a".repeat(4096)], 4096).is_err());
     }
 
     #[test]
