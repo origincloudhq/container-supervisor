@@ -19,6 +19,8 @@
 
 #[path = "support/garbage.rs"]
 mod garbage;
+#[path = "support/layers.rs"]
+mod layers;
 #[path = "support/registry.rs"]
 mod registry;
 
@@ -51,7 +53,7 @@ use origin_container_supervisor::metadata::http::{Method, Request, Response, Tra
 use origin_container_supervisor::objects::ObjectFetcher;
 use origin_container_supervisor::run::containerd::Containerd;
 use origin_container_supervisor::run::output::{Journal, JournalAndConsole};
-use origin_container_supervisor::run::{RunError, RunPaths, Sources, run_container};
+use origin_container_supervisor::run::{RunError, RunPaths, Sources, host, run_container};
 use origin_container_supervisor::secrets::SecretFetcher;
 use origin_container_supervisor::supervise::Shutdown;
 use registry::{BlobStore, Login, PASSWORD, Registry, USER};
@@ -181,6 +183,15 @@ static CONTAINER: Mutex<()> = Mutex::new(());
 const REGISTRY: &str = "public.ecr.aws";
 const REPOSITORY: &str = "docker/library/busybox";
 const TAG: &str = "1.36";
+const MANY_LAYERS_DIGEST: &str =
+    "sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929";
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
 
 fn image_ref(tag: Option<&str>, digest: Option<&str>) -> ImageRef {
     ImageRef {
@@ -594,6 +605,72 @@ fn runs_the_container_with_an_object_file() {
     );
 }
 
+/// An image of many layers, pinned by digest: PostgreSQL's, whose user is made
+/// in a layer above the base system's.
+#[test]
+#[ignore = "needs root, containerd and a registry"]
+fn runs_an_image_of_many_layers() {
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(dir.path());
+    let image_ref = ImageRef {
+        registry: REGISTRY.to_string(),
+        repository: "docker/library/postgres".to_string(),
+        tag: None,
+        digest: Some(MANY_LAYERS_DIGEST.to_string()),
+    };
+    let image = pull(
+        &image_ref,
+        &dir.path().join("state"),
+        &Console::new(1 << 20),
+    );
+    let layers = runtime().block_on(async {
+        let containerd = Containerd::connect(&paths.socket).await.unwrap();
+        let settings = containerd.image_settings(&image.pinned.to_string()).await;
+        settings.unwrap().diff_ids.len()
+    });
+    assert!(layers >= 12, "the image has only {layers} layers");
+
+    let mut config = container(image_ref);
+    config.command = Some(vec!["/bin/sh".into(), "-c".into()]);
+    config.args = Some(vec!["echo \"user=$(id -un) home=$HOME\"".to_string()]);
+    config.user = Some(User {
+        uid: 999,
+        gid: None,
+    });
+    let run = run(&config, &image, &paths, dir.path());
+    assert_eq!(run.code, 0, "{}", run.console);
+    let journal = run.journal.join("");
+    assert!(
+        journal.contains("MESSAGE=user=postgres home=/var/lib/postgresql\n"),
+        "{journal}"
+    );
+}
+
+/// With this many layers the probe's options do not fit in a page, whatever
+/// image a registry has.
+#[test]
+#[ignore = "needs root and containerd"]
+fn reads_the_users_through_more_layers_than_fit_in_a_page() {
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let layered = runtime.block_on(layers::layered(&socket(), 64));
+    let options: usize = layered.mounts[0].options.iter().map(String::len).sum();
+    assert!(options > 4096, "only {options} bytes of options");
+
+    let users = host::read_user_database(&layered.mounts, &dir.path().join("probe"));
+
+    runtime.block_on(layered.remove(&socket()));
+    let (passwd, group) = users.unwrap();
+    assert_eq!(passwd.as_deref(), Some("bottom\n"));
+    assert_eq!(group.as_deref(), Some("top\n"));
+}
+
 /// A start's snapshot has no container yet when it is prepared, and the
 /// deletions before it (the earlier start's, the pull's lease) have containerd
 /// collect garbage at any moment.
@@ -604,11 +681,7 @@ fn keeps_a_prepared_snapshot_through_a_garbage_collection() {
     let _one = CONTAINER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
+    runtime().block_on(async {
         let containerd = Containerd::connect(Path::new(&socket())).await.unwrap();
         // Not the container's id, and on no image: none is needed.
         let key = format!("origin-gc-test-{}", std::process::id());
