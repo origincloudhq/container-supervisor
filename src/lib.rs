@@ -8,6 +8,7 @@ pub mod console;
 pub mod https;
 pub mod image;
 pub mod launch;
+pub mod logging;
 pub mod metadata;
 pub mod objects;
 pub mod run;

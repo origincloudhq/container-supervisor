@@ -1,5 +1,5 @@
 //! The configuration the metadata service gives the supervisor: the typed
-//! model of schema version 1 ([`model`]) and its parsing from the JSON
+//! model of schema versions 1 and 2 ([`model`]) and its parsing from the JSON
 //! answer ([`parse`]).
 
 pub mod model;

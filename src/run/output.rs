@@ -127,13 +127,32 @@ impl Journal {
         entry
     }
 
+    /// The datagram for one of the supervisor's own messages, at the
+    /// priority `info`.
+    pub fn message_entry(&self, text: &str) -> Vec<u8> {
+        format!(
+            "MESSAGE={text}\nPRIORITY=6\nSYSLOG_IDENTIFIER={}\n",
+            self.identifier
+        )
+        .into_bytes()
+    }
+
     /// The first error since the last call, for the console.
     pub fn take_error(&self) -> Option<String> {
         self.failed.lock().ok()?.take()
     }
 
     pub fn send(&self, stream: Stream, text: &[u8]) {
-        let Err(error) = self.socket.send_to(&self.entry(stream, text), &self.path) else {
+        self.write(&self.entry(stream, text));
+    }
+
+    /// Sends one line of the supervisor's own, which has no newline.
+    pub fn send_message(&self, text: &str) {
+        self.write(&self.message_entry(text));
+    }
+
+    fn write(&self, entry: &[u8]) {
+        let Err(error) = self.socket.send_to(entry, &self.path) else {
             return;
         };
         if let Ok(mut failed) = self.failed.lock() {
@@ -325,6 +344,15 @@ mod tests {
                 .contains("/nonexistent/journal")
         );
         assert_eq!(journal.take_error(), None);
+    }
+
+    #[test]
+    fn the_supervisors_messages_are_entries_of_its_own() {
+        let journal = Journal::new("/nonexistent", "origin-container-supervisor").unwrap();
+        assert_eq!(
+            journal.message_entry("starting"),
+            b"MESSAGE=starting\nPRIORITY=6\nSYSLOG_IDENTIFIER=origin-container-supervisor\n"
+        );
     }
 
     struct Collect(Mutex<Vec<(Stream, String)>>);
