@@ -4,14 +4,16 @@ The one program of Origin Cloud's container OS (`origin-linux-13-container`,
 built in [origincloudhq/origin-linux](https://github.com/origincloudhq/origin-linux))
 that is Origin's own. It is a Rust daemon that reads the instance's image
 configuration from the metadata service, prepares what the container needs,
-runs exactly one container through containerd and keeps it running.
+runs one container through containerd, with its sidecars if it names any, and
+keeps it running.
 
 It is public because it runs in your instance: you can read what runs there,
 and the image's SBOM points at this source, which anyone can build.
 
 ## What it does
 
-- Runs **one container per instance**, on the **host network**.
+- Runs **one container per instance**, on the **host network**, and beside it
+  the [sidecars](#sidecars) the configuration names, at most four.
 - Reads the instance's image configuration from the metadata service,
   `GET /origin/v1/image-config`.
 - Prepares what the container needs, starts it through containerd, and keeps
@@ -21,8 +23,9 @@ and the image's SBOM points at this source, which anyone can build.
 
 ## What it does not do
 
-- It runs no second container, and it is not an orchestrator or a scheduler.
-- It gives the container no network of its own: no port mapping, no bridge.
+- It is not an orchestrator or a scheduler: the containers of an instance are a
+  fixed list, with no dependencies to declare and nothing to schedule.
+- It gives no container a network of its own: no port mapping, no bridge.
 - It does not pull configuration from anywhere but the instance's metadata
   service. The values of the secrets the configuration names come from Secret
   Manager, see [Secrets](#secrets), and the objects it names from their
@@ -35,7 +38,7 @@ metadata service and writes its messages to the serial console (`/dev/ttyS0`);
 it pulls the block's image through containerd's gRPC API, by digest, or
 by a tag resolved once per instance and recorded under `/var/lib/origin/`, and
 writes the digest that runs to the console; refusals (a family that is not a container OS family, a schema version other
-than 1 and 2) are written there too, and it keeps
+than 1, 2 and 3) are written there too, and it keeps
 running instead of exiting into a restart loop. It then waits for each volume
 of `volumeMounts` (`/dev/disk/by-id/virtio-<volume id>`), gives a blank one an
 ext4 file system, mounts ext4 and XFS at `/var/lib/origin/volumes/<volume id>`
@@ -58,12 +61,75 @@ ten minutes (a start that fails, and a failed pull, use the same delays). With
 `NEVER`, or when `ON_FAILURE` sees exit code 0, it writes why to the console and
 powers the instance off with `poweroff`. On `SIGTERM`, the OS shutting down, the
 container gets `SIGTERM`, 30 seconds to stop, then `SIGKILL`, and the supervisor
-ends after it; the systemd unit's `TimeoutStopSec` must be longer than that.
+ends after it and the sidecars; the systemd unit's `TimeoutStopSec` must be
+longer than all of that.
+
+## Schema versions
+
+| Version | Fields |
+|---|---|
+| 1 | `image`, `command`, `args`, `env`, `files`, `volumeMounts`, `workingDir`, `user`, `restartPolicy`, `registryCredentials` |
+| 2 | version 1 and [`sidecars`](#sidecars) |
+| 3 | version 2 and [`logging`](#logs) |
+
+A field of a later version than the block's is refused, as any unknown field
+is.
+
+## Sidecars
+
+Containers that run beside the main container, for as long as it does, as
+Kubernetes' sidecars (init containers with `restartPolicy: Always`) do. With
+schema version 2 or later:
+
+```json
+{
+  "image": "docker.io/library/app:1.2",
+  "sidecars": [
+    { "name": "proxy", "image": "docker.io/library/proxy:3.4",
+      "env": { "UPSTREAM": "https://example.com" } }
+  ]
+}
+```
+
+- At most **4**. An empty list is the same as none.
+- `name` is required, different for each sidecar, a file name of at most 63
+  characters (no `/`, not `.` or `..`, no control characters) and not `main`.
+- `image` is required. `command`, `args`, `env`, `files`, `user`, `workingDir`
+  and `registryCredentials` are optional, with the form, the limits and the
+  meaning they have for the main container. Anything else is refused,
+  `volumeMounts` and `restartPolicy` included.
+- All containers are on the host's network, so they reach each other on
+  `127.0.0.1`. They share no file system and no PID namespace.
+- **Start:** the sidecars start in the list's order, each once the one before it
+  runs, and the main container once the last one runs. "Runs" means its
+  process was started: a sidecar that isn't ready to serve yet is the main
+  program's to retry. A sidecar that can't start (a failing pull, a missing
+  secret) is reported and retried with the main container's delays, and holds
+  back what comes after it. Once the main container has started, no sidecar's
+  failure stops it.
+- **Restart:** a sidecar is restarted whenever it exits, whatever its exit code
+  and `restartPolicy`, with the same delays. Its exit restarts or stops no
+  other container, and a restart of the main container restarts no sidecar.
+- **Stop:** when the OS shuts down, the main container is stopped first, with
+  its whole grace period while the sidecars still run. Then the sidecars, in
+  reverse order: each gets `SIGTERM` once the one after it in the list is gone.
+  All of them together have 15 seconds, then `SIGKILL`; one that takes all of
+  it leaves none to those before it. When the main container ends for good, the
+  sidecars are stopped the same way before the instance is powered off. A
+  sidecar's program is PID 1 of its container: a signal it doesn't handle is
+  ignored.
+- A sidecar's tag is resolved once per instance, as the main image's is, and
+  recorded by the sidecar's name.
+- A sidecar's journal entries have `CONTAINER_NAME` set to its name, the main
+  container's to `main`. On the serial console a sidecar's output is prefixed
+  `proxy/stdout` or `proxy/stderr`, and the supervisor's messages about it
+  `sidecar proxy:`. The main container's lines are prefixed `stdout` or
+  `stderr`.
 
 ## Logs
 
 The journal of the container OS is in RAM and the serial console keeps little:
-both are gone with the instance. With schema version 2 of the container family,
+both are gone with the instance. With schema version 3 of the container family,
 the configuration can name a log group to keep the logs in:
 
 ```json
@@ -72,7 +138,8 @@ the configuration can name a log group to keep the logs in:
 
 Without it nothing is shipped. With it, these go to the log group:
 
-- the container's stdout and stderr, marked `log.iostream`;
+- the stdout and stderr of the container and its sidecars, marked
+  `log.iostream`, with `container.name` (`main` or the sidecar's name);
 - the supervisor's own messages, which it then writes to the journal as well as
   to the console;
 - every journal entry of priority `warning` or more severe, the kernel's
@@ -95,8 +162,8 @@ platform derives the resource from the credential.
   so once, as it does for entries a partial success refuses. So a wrong log
   group or a missing permission loses what is refused, not the whole journal:
   the batches after it are held back with the same doubling delays.
-- When the OS shuts down, what is left is sent after the container has stopped,
-  for at most 10 seconds.
+- When the OS shuts down, what is left is sent after the containers have
+  stopped, for at most 10 seconds.
 - What the container prints is shipped as it is. The supervisor puts no secret
   value and no token into a message or a request's body.
 
@@ -201,8 +268,8 @@ path-style. So a changed object takes effect at the next restart. The service
 account needs to be allowed to read the objects. The key is taken byte for
 byte: repeated slashes and `.` or `..` segments are part of it.
 
-- An object is at most **64 MiB**. All files share a tmpfs under `/run`, which
-  holds at most half of the instance's memory.
+- An object is at most **64 MiB**. All files of a container share a tmpfs under
+  `/run`, which holds at most half of the instance's memory.
 - The file has the entry's `mode`, belongs to the user and group the container
   runs as and is bound read-only at its `path`, as a secret file is.
 - If an object cannot be had whole, the container is not started: the console
@@ -263,8 +330,9 @@ It produces:
 - `origin-container-supervisor_<version>_amd64.deb`, the Debian 13 package: the
   binary in `/usr/bin` and the systemd unit
   `origin-container-supervisor.service` (after `network-online.target` and
-  `containerd.service`, `Restart=on-failure`, a stop timeout of 60 seconds,
-  longer than the container's 30-second grace period). The package does not
+  `containerd.service`, `Restart=on-failure`, a stop timeout of 75 seconds,
+  longer than the main container's 30-second grace period, the sidecars' 15
+  and the 10 for the logs together). The package does not
   enable the unit; the container OS image does, with a systemd preset. A
   prerelease's package version has its suffix behind `~`, so `0.2.0-rc.1` is
   packaged as `0.2.0~rc.1`;

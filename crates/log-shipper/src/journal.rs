@@ -14,7 +14,8 @@ use crate::position::Position;
 const MAX_FIELD: usize = 64 * 1024;
 
 /// The fields asked of `journalctl`, besides the ones it always gives.
-const FIELDS: &str = "MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_TRANSPORT,CONTAINER_STREAM";
+const FIELDS: &str =
+    "MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_TRANSPORT,CONTAINER_STREAM,CONTAINER_NAME";
 
 /// One journal entry, as far as it is shipped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct Entry {
     pub transport: Option<String>,
     /// The `CONTAINER_STREAM` field.
     pub stream: Option<String>,
+    /// The `CONTAINER_NAME` field.
+    pub container: Option<String>,
     pub message: Vec<u8>,
 }
 
@@ -237,6 +240,7 @@ fn set(entry: &mut Entry, name: &[u8], value: Vec<u8>) {
         b"SYSLOG_IDENTIFIER" => entry.identifier = Some(text()),
         b"_TRANSPORT" => entry.transport = Some(text()),
         b"CONTAINER_STREAM" => entry.stream = Some(text()),
+        b"CONTAINER_NAME" => entry.container = Some(text()),
         b"MESSAGE" => entry.message = value,
         _ => {}
     }
@@ -260,7 +264,7 @@ mod tests {
         let mut input = export(26, "a=b");
         input.extend_from_slice(b"__CURSOR=s=aa;i=1b\nMESSAGE\n");
         input.extend_from_slice(&5u64.to_le_bytes());
-        input.extend_from_slice(b"x\n\n\xffy\nCONTAINER_STREAM=stderr\n\n");
+        input.extend_from_slice(b"x\n\n\xffy\nCONTAINER_STREAM=stderr\nCONTAINER_NAME=proxy\n\n");
         // Cut off in the middle: not an entry.
         input.extend_from_slice(b"__CURSOR=s=aa;i=1c\nMESSAGE\n\x09\0\0");
         let mut input = input.as_slice();
@@ -274,6 +278,7 @@ mod tests {
         let second = read_entry(&mut input).unwrap().unwrap();
         assert_eq!(second.message, b"x\n\n\xffy");
         assert_eq!(second.stream.as_deref(), Some("stderr"));
+        assert_eq!(second.container.as_deref(), Some("proxy"));
         assert_eq!(read_entry(&mut input).unwrap(), None);
     }
 

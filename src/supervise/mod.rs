@@ -64,6 +64,14 @@ pub trait Lifecycle {
     fn requested(&self) -> bool;
     /// Waits `duration`, or until the OS shuts down. `true` if it did.
     fn pause(&self, duration: Duration) -> bool;
+    /// What is said when a start ends because of the shutdown.
+    fn stopped(&self) -> &'static str {
+        "the container is stopped; the supervisor ends"
+    }
+    /// What is said when the shutdown ends a delay.
+    fn not_restarted(&self) -> &'static str {
+        "the OS is shutting down; the container is not restarted"
+    }
 }
 
 impl Lifecycle for Shutdown {
@@ -124,7 +132,7 @@ pub fn supervise(
         let ran = clock.now().saturating_sub(started);
 
         if life.requested() {
-            console.supervisor("the container is stopped; the supervisor ends");
+            console.supervisor(life.stopped());
             return;
         }
         if ran >= HEALTHY_AFTER {
@@ -155,7 +163,7 @@ pub fn supervise(
             delay.as_secs()
         ));
         if life.pause(delay) {
-            console.supervisor("the OS is shutting down; the container is not restarted");
+            console.supervisor(life.not_restarted());
             return;
         }
     }

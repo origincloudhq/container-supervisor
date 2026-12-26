@@ -2,7 +2,7 @@
 name = "origin-container-supervisor"
 version = "0.2.1"
 edition = "2024"
-description = "Runs the one container of an Origin Cloud container OS instance"
+description = "Runs the container of an Origin Cloud container OS instance, and its sidecars"
 license = "Apache-2.0"
 repository = "https://github.com/origincloudhq/container-supervisor"
 publish = false

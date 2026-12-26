@@ -1,5 +1,5 @@
-//! `origin-container-supervisor`: runs the one container of an Origin Cloud
-//! container OS instance.
+//! `origin-container-supervisor`: runs the container of an Origin Cloud
+//! container OS instance, and its sidecars.
 
 use std::fs::OpenOptions;
 use std::process::ExitCode;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use origin_container_supervisor::clock::SystemClock;
-use origin_container_supervisor::config::parse_image_config;
+use origin_container_supervisor::config::{MAX_SIDECARS, parse_image_config};
 use origin_container_supervisor::console::Console;
 use origin_container_supervisor::image::containerd::{ContainerdPuller, SOCKET};
 use origin_container_supervisor::image::credentials::BlockCredentials;
@@ -19,7 +19,11 @@ use origin_container_supervisor::metadata::MetadataClient;
 use origin_container_supervisor::metadata::http::HttpTransport;
 use origin_container_supervisor::run::output::{JOURNAL_SOCKET, Journal, JournalAndConsole};
 use origin_container_supervisor::run::stop::stop_container;
-use origin_container_supervisor::run::{RunPaths, Sources, run_container};
+use origin_container_supervisor::run::{
+    RunPaths, Sources, remove_leftovers, run_container, sidecar_id,
+};
+use origin_container_supervisor::sidecars::platform::Platform;
+use origin_container_supervisor::sidecars::{GRACE, PowerOffAfter, Sidecars};
 use origin_container_supervisor::supervise::{Found, Shutdown, SystemPowerOff, signal, supervise};
 use origin_container_supervisor::volumes::{self, SystemHost};
 use origin_log_shipper::Shipper;
@@ -70,11 +74,13 @@ fn run() -> ExitCode {
     let pump = Arc::new(Mutex::new(Some(pump)));
     let shutdown = Arc::new(Shutdown::new());
     let shipper = Arc::new(OnceLock::new());
+    let sidecars = Arc::new(OnceLock::new());
     watch_for_term(
         shutdown.clone(),
         console.clone(),
         pump.clone(),
         shipper.clone(),
+        sidecars.clone(),
     );
     console.supervisor(&format!(
         "origin-container-supervisor {} starting",
@@ -97,6 +103,14 @@ fn run() -> ExitCode {
                 config.container.image.repository,
                 config.container.restart_policy.as_str(),
             ));
+            for sidecar in &config.sidecars {
+                console.supervisor(&format!(
+                    "image config: sidecar {}: image {}/{}",
+                    sidecar.name,
+                    sidecar.container.image.registry,
+                    sidecar.container.image.repository,
+                ));
+            }
             // Before anything that can fail, so that the log group hears why.
             match &config.log_group {
                 Some(group) => {
@@ -118,26 +132,6 @@ fn run() -> ExitCode {
                 // exiting would only restart the service into the same state.
                 park(&console)
             }
-            let mut puller = match ContainerdPuller::new(SOCKET) {
-                Ok(puller) => puller,
-                Err(error) => {
-                    console.supervisor(&format!("cannot start the image puller: {error}"));
-                    park(&console)
-                }
-            };
-            let sources = Arc::new(Sources::platform());
-            // Does not return before the image is in the content store.
-            let image = ensure_image(
-                &config.container.image,
-                &mut puller,
-                &BlockCredentials {
-                    fetcher: &sources.secrets,
-                    reference: config.container.registry_credentials.as_ref(),
-                },
-                &DigestRecord::new(STATE_DIR),
-                &clock,
-                &console,
-            );
             let journal = match Journal::new(JOURNAL_SOCKET, logging::CONTAINER_IDENTIFIER) {
                 Ok(journal) => journal,
                 Err(error) => {
@@ -147,24 +141,67 @@ fn run() -> ExitCode {
             };
             let sink = Arc::new(JournalAndConsole::new(journal, console.clone()));
             let paths = RunPaths::default();
-            supervise(
-                config.container.restart_policy,
-                || {
-                    run_container(
-                        &config.container,
-                        &image,
-                        &paths,
-                        sink.clone(),
-                        &console,
-                        &shutdown,
-                        &sources,
-                    )
-                },
-                &clock,
-                &*shutdown,
-                &SystemPowerOff,
-                &console,
-            );
+            let sources = Arc::new(Sources::platform());
+
+            // A supervisor that died left its containers running, and the
+            // block may have had more sidecars then.
+            let mut left: Vec<String> = (0..MAX_SIDECARS).map(sidecar_id).collect();
+            if !config.sidecars.is_empty() {
+                left.push(paths.id.clone());
+            }
+            remove_leftovers(&paths.socket, &left, &console);
+            let names = config.sidecars.iter().map(|s| s.name.clone()).collect();
+            let platform = Platform {
+                sidecars: config.sidecars.clone(),
+                paths: paths.clone(),
+                state_dir: STATE_DIR.into(),
+                journal_socket: JOURNAL_SOCKET.into(),
+                sources: sources.clone(),
+            };
+            let sidecars =
+                sidecars.get_or_init(|| Sidecars::new(platform, names, GRACE, console.clone()));
+
+            // `false` when the OS shuts down before the last one runs.
+            if sidecars.start(&shutdown) {
+                let mut puller = match ContainerdPuller::new(SOCKET) {
+                    Ok(puller) => puller,
+                    Err(error) => {
+                        console.supervisor(&format!("cannot start the image puller: {error}"));
+                        park(&console)
+                    }
+                };
+                // Does not return before the image is in the content store.
+                let image = ensure_image(
+                    &config.container.image,
+                    &mut puller,
+                    &BlockCredentials {
+                        fetcher: &sources.secrets,
+                        reference: config.container.registry_credentials.as_ref(),
+                    },
+                    &DigestRecord::new(STATE_DIR),
+                    &clock,
+                    &console,
+                );
+                supervise(
+                    config.container.restart_policy,
+                    || {
+                        run_container(
+                            &config.container,
+                            &image,
+                            &paths,
+                            sink.clone(),
+                            &console,
+                            &shutdown,
+                            &sources,
+                        )
+                    },
+                    &clock,
+                    &*shutdown,
+                    &PowerOffAfter(sidecars, SystemPowerOff),
+                    &console,
+                );
+            }
+            sidecars.stop();
             flush(&shipper);
             // What was said last must reach the port before the process ends.
             console.close();
@@ -205,14 +242,16 @@ fn join_pump(pump: &Pump) {
     }
 }
 
-/// The OS shutting down: `SIGTERM` stops the container, with a grace period,
-/// and the supervisor ends after it. Without a container there is nothing to
-/// wait for and the supervisor ends at once.
+/// The OS shutting down: `SIGTERM` stops the main container, with a grace
+/// period, then the sidecars, and the supervisor ends after them. Without a
+/// main container the sidecars are stopped at once, and without any container
+/// there is nothing to wait for.
 fn watch_for_term(
     shutdown: Arc<Shutdown>,
     console: Console,
     pump: Pump,
     shipper: Arc<OnceLock<Shipper>>,
+    sidecars: Arc<OnceLock<Sidecars<Platform>>>,
 ) {
     thread::spawn(move || {
         if let Err(error) = signal::wait_for_term() {
@@ -226,7 +265,9 @@ fn watch_for_term(
                 &console,
             ),
             Found::Idle => {
-                console.supervisor("the OS is shutting down; no container is running");
+                if !sidecars.get().is_some_and(Sidecars::stop) {
+                    console.supervisor("the OS is shutting down; no container is running");
+                }
                 flush(&shipper);
                 console.close();
                 join_pump(&pump);

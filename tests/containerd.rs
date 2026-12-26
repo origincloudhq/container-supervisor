@@ -38,7 +38,7 @@ use base64::engine::general_purpose::STANDARD;
 use origin_container_supervisor::clock::SystemClock;
 use origin_container_supervisor::config::model::{
     ContainerConfig, EnvValue, File, FileSource, ImageRef, ObjectRef, RestartPolicy, SecretRef,
-    User, VolumeMount,
+    Sidecar, User, VolumeMount,
 };
 use origin_container_supervisor::console::Console;
 use origin_container_supervisor::https::{Download, DownloadError, Https, HttpsError};
@@ -53,8 +53,11 @@ use origin_container_supervisor::metadata::http::{Method, Request, Response, Tra
 use origin_container_supervisor::objects::ObjectFetcher;
 use origin_container_supervisor::run::containerd::Containerd;
 use origin_container_supervisor::run::output::{Journal, JournalAndConsole};
+use origin_container_supervisor::run::stop::stop_container;
 use origin_container_supervisor::run::{RunError, RunPaths, Sources, host, run_container};
 use origin_container_supervisor::secrets::SecretFetcher;
+use origin_container_supervisor::sidecars::platform::Platform;
+use origin_container_supervisor::sidecars::{GRACE, Sidecars};
 use origin_container_supervisor::supervise::Shutdown;
 use registry::{BlobStore, Login, PASSWORD, Registry, USER};
 use sha2::{Digest, Sha256};
@@ -849,4 +852,209 @@ fn pulls_from_a_private_registry_without_keeping_the_credentials() {
         files_with(&root, needle.as_bytes(), &mut found);
         assert!(found.is_empty(), "the credentials are on disk: {found:?}");
     }
+}
+
+/// Everything the containers log, read as it arrives: a socket nobody reads
+/// would hold them up.
+fn collect_journal(socket: &Path) -> Arc<Mutex<Vec<String>>> {
+    let server = UnixDatagram::bind(socket).unwrap();
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let into = entries.clone();
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 64 * 1024];
+        while let Ok(n) = server.recv(&mut buffer) {
+            let entry = String::from_utf8_lossy(&buffer[..n]).into_owned();
+            into.lock().unwrap().push(entry);
+        }
+    });
+    entries
+}
+
+/// Waits until `text` is in what `read` adds up to.
+fn wait_for(text: &str, mut read: impl FnMut() -> String) {
+    let started = std::time::Instant::now();
+    loop {
+        let all = read();
+        if all.contains(text) {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{text:?} not in {all}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A sidecar that runs `script` in a shell.
+fn sidecar(name: &str, tag: &str, script: &str) -> Sidecar {
+    let mut config = container(image_ref(Some(tag), None));
+    config.command = Some(vec!["/bin/sh".into(), "-c".into()]);
+    config.args = Some(vec![script.to_string()]);
+    config.restart_policy = RestartPolicy::Always;
+    Sidecar {
+        name: name.to_string(),
+        container: config,
+    }
+}
+
+fn sidecars(
+    list: Vec<Sidecar>,
+    dir: &Path,
+    journal_socket: &Path,
+    console: &Console,
+) -> Sidecars<Platform> {
+    let names = list.iter().map(|sidecar| sidecar.name.clone()).collect();
+    let platform = Platform {
+        sidecars: list,
+        paths: paths(dir),
+        state_dir: dir.join("state"),
+        journal_socket: journal_socket.to_path_buf(),
+        sources: Arc::new(stub_sources()),
+    };
+    Sidecars::new(platform, names, GRACE, console.clone())
+}
+
+/// What the console has said so far, added to `said`.
+fn said_by(console: &Console, said: &mut Vec<u8>) -> String {
+    console.drain_into(said).unwrap();
+    String::from_utf8_lossy(said).into_owned()
+}
+
+#[test]
+#[ignore = "needs root, containerd and a registry"]
+fn runs_sidecars_beside_the_main_container() {
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(dir.path());
+    let socket = dir.path().join("journal");
+    let entries = collect_journal(&socket);
+    let journal = || entries.lock().unwrap().join("");
+    let console = Console::new(1 << 20);
+    let mut said = Vec::new();
+
+    // A server on loopback, and as PID 1 it has to handle `SIGTERM` itself.
+    let mut server = sidecar(
+        "server",
+        TAG,
+        "mkdir /tmp/www && cp /etc/answer /tmp/www/answer \
+         && httpd -p 127.0.0.1:18099 -h /tmp/www \
+         && trap 'echo server-stops; exit 0' TERM; while :; do sleep 0.1; done",
+    );
+    server.container.files = vec![File {
+        path: "/etc/answer".to_string(),
+        mode: 0o444,
+        source: FileSource::Content("from-the-sidecar\n".to_string()),
+    }];
+    let crashing = sidecar("crashing", TAG, "echo crashing-runs; exit 3");
+    let sidecars = sidecars(vec![server, crashing], dir.path(), &socket, &console);
+
+    let image = pull(
+        &image_ref(Some(TAG), None),
+        &dir.path().join("state"),
+        &Console::new(1 << 20),
+    );
+    let mut config = container(image_ref(Some(TAG), None));
+    config.command = Some(vec!["/bin/sh".into(), "-c".into()]);
+    config.args = Some(vec![
+        "trap 'wget -qO- http://127.0.0.1:18099/answer; exit 0' TERM; echo main-runs; \
+         while :; do sleep 0.1; done"
+            .to_string(),
+    ]);
+
+    let shutdown = Shutdown::new();
+    assert!(sidecars.start(&shutdown));
+    let sink = Arc::new(JournalAndConsole::new(
+        Journal::new(&socket, "origin-container").unwrap(),
+        console.clone(),
+    ));
+    std::thread::scope(|scope| {
+        let main = scope.spawn(|| {
+            run_container(
+                &config,
+                &image,
+                &paths,
+                sink,
+                &console,
+                &shutdown,
+                &Arc::new(stub_sources()),
+            )
+        });
+        wait_for("MESSAGE=main-runs\n", journal);
+        wait_for("sidecar crashing: restart policy ALWAYS: restart 2", || {
+            said_by(&console, &mut said)
+        });
+        stop_container(&paths.socket, &SystemClock::new(), &console);
+        assert_eq!(main.join().unwrap().expect("the container runs"), 0);
+    });
+    sidecars.stop();
+
+    // The main container reached its sidecar while it was stopping.
+    wait_for(
+        "MESSAGE=from-the-sidecar\nPRIORITY=6\nSYSLOG_IDENTIFIER=origin-container\n\
+         CONTAINER_STREAM=stdout\nCONTAINER_NAME=main\n",
+        journal,
+    );
+    wait_for(
+        "MESSAGE=server-stops\nPRIORITY=6\nSYSLOG_IDENTIFIER=origin-container\n\
+         CONTAINER_STREAM=stdout\nCONTAINER_NAME=server\n",
+        journal,
+    );
+    let said = said_by(&console, &mut said);
+    let at = |text: &str| {
+        said.find(text)
+            .unwrap_or_else(|| panic!("{text:?} not in {said}"))
+    };
+    assert!(
+        at("sidecar server: starting the container")
+            < at("sidecar crashing: starting the container")
+    );
+    assert!(
+        at("sidecar crashing: starting the container") < at("supervisor: starting the container")
+    );
+    assert!(at("the container has stopped") < at("stopping the sidecars"));
+    at("crashing/stdout: crashing-runs");
+    assert!(!said.contains("sending SIGKILL"), "{said}");
+}
+
+#[test]
+#[ignore = "needs root, containerd and a registry"]
+fn a_sidecar_whose_image_cannot_be_pulled_holds_back_what_comes_after() {
+    let _one = CONTAINER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("journal");
+    let _entries = collect_journal(&socket);
+    let console = Console::new(1 << 20);
+    let mut said = Vec::new();
+    let waits = "trap 'exit 0' TERM; while :; do sleep 0.1; done";
+    let sidecars = sidecars(
+        vec![
+            sidecar("first", TAG, waits),
+            sidecar("second", "no-such-tag", waits),
+        ],
+        dir.path(),
+        &socket,
+        &console,
+    );
+
+    let shutdown = Shutdown::new();
+    std::thread::scope(|scope| {
+        let starting = scope.spawn(|| sidecars.start(&shutdown));
+        wait_for("sidecar second: pull of image", || {
+            said_by(&console, &mut said)
+        });
+        assert!(!starting.is_finished());
+        shutdown.request();
+        assert!(!starting.join().unwrap());
+    });
+    sidecars.stop();
+    let said = said_by(&console, &mut said);
+    assert!(
+        said.contains("sidecar first: the container is stopped"),
+        "{said}"
+    );
 }

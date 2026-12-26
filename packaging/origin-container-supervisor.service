@@ -2,7 +2,7 @@
 Description=Origin container supervisor
 Documentation=https://github.com/origincloudhq/container-supervisor
 # The supervisor reads the instance's configuration from the metadata service
-# and runs its container through containerd.
+# and runs its containers through containerd.
 Wants=network-online.target containerd.service
 After=network-online.target containerd.service
 
@@ -11,9 +11,10 @@ Type=simple
 ExecStart=/usr/bin/origin-container-supervisor
 Restart=on-failure
 RestartSec=5s
-# The container gets a 30 second grace period to stop; the supervisor must
-# outlive it, or systemd kills it halfway through a clean stop.
-TimeoutStopSec=60s
+# The main container gets a 30 second grace period to stop, then its sidecars
+# get 15 seconds together, then the logs 10 seconds to be sent; the supervisor
+# must outlive all of it, or systemd kills it halfway through a clean stop.
+TimeoutStopSec=75s
 
 [Install]
 WantedBy=multi-user.target

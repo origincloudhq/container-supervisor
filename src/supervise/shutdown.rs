@@ -33,8 +33,14 @@ pub enum Found {
 ///
 /// [`begin_run`]: Shutdown::begin_run
 pub struct Shutdown {
-    phase: Mutex<Phase>,
+    state: Mutex<State>,
     changed: Condvar,
+}
+
+struct State {
+    phase: Phase,
+    /// A start is under way, whether or not shutdown was requested since.
+    active: bool,
 }
 
 impl Default for Shutdown {
@@ -46,13 +52,16 @@ impl Default for Shutdown {
 impl Shutdown {
     pub fn new() -> Self {
         Shutdown {
-            phase: Mutex::new(Phase::Idle),
+            state: Mutex::new(State {
+                phase: Phase::Idle,
+                active: false,
+            }),
             changed: Condvar::new(),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Phase> {
-        self.phase
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -60,48 +69,63 @@ impl Shutdown {
     /// Marks a start as under way. `false` if shutdown was requested: then
     /// nothing may start.
     pub fn begin_run(&self) -> bool {
-        let mut phase = self.lock();
-        if *phase == Phase::Requested {
+        let mut state = self.lock();
+        if state.phase == Phase::Requested {
             return false;
         }
-        *phase = Phase::Running;
+        state.phase = Phase::Running;
+        state.active = true;
         true
     }
 
     /// The start is over, its task gone.
     pub fn end_run(&self) {
-        let mut phase = self.lock();
-        if *phase == Phase::Running {
-            *phase = Phase::Idle;
+        let mut state = self.lock();
+        if state.phase == Phase::Running {
+            state.phase = Phase::Idle;
         }
+        state.active = false;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Waits until no start is under way, for at most `duration`. `true` if
+    /// none is.
+    pub fn wait_idle(&self, duration: Duration) -> bool {
+        let state = self.lock();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, duration, |state| state.active)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !state.active
     }
 
     /// Requests shutdown and says what was going on.
     pub fn request(&self) -> Found {
-        let mut phase = self.lock();
-        let found = match *phase {
+        let mut state = self.lock();
+        let found = match state.phase {
             Phase::Idle => Found::Idle,
             Phase::Running => Found::Running,
             Phase::Requested => Found::Already,
         };
-        *phase = Phase::Requested;
-        drop(phase);
+        state.phase = Phase::Requested;
+        drop(state);
         self.changed.notify_all();
         found
     }
 
     pub fn requested(&self) -> bool {
-        *self.lock() == Phase::Requested
+        self.lock().phase == Phase::Requested
     }
 
     /// Waits `duration`, or until shutdown is requested. `true` if it was.
     pub fn pause(&self, duration: Duration) -> bool {
-        let phase = self.lock();
-        let (phase, _) = self
+        let state = self.lock();
+        let (state, _) = self
             .changed
-            .wait_timeout_while(phase, duration, |phase| *phase != Phase::Requested)
+            .wait_timeout_while(state, duration, |state| state.phase != Phase::Requested)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *phase == Phase::Requested
+        state.phase == Phase::Requested
     }
 }
 

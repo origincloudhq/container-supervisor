@@ -268,6 +268,7 @@ impl Memory {
             identifier: Some(identifier.into()),
             transport: Some("journal".into()),
             stream: (identifier == "app").then(|| "stdout".into()),
+            container: (identifier == "app").then(|| "main".into()),
             message: message.into(),
         });
         if journal.0.len() > self.1 {
@@ -399,7 +400,8 @@ fn selected_entries_arrive_with_the_token_and_the_group() {
         attributes,
         [
             ("syslog.identifier".into(), "app".into()),
-            ("log.iostream".into(), "stdout".into())
+            ("log.iostream".into(), "stdout".into()),
+            ("container.name".into(), "main".into())
         ]
     );
     assert_eq!((body(kernel), kernel.severity), ("a warning".into(), 13));

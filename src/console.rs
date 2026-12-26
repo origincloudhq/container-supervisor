@@ -11,8 +11,8 @@
 //!   dropped and the gap is marked (`[… 4812 bytes dropped]`), so a slow
 //!   115200-baud port never blocks the container.
 //!
-//! Every line carries a timestamp and its source. [`Console`] is the handle
-//! producers hold; [`Console::pump`] is the writer loop that owns the port.
+//! Every line carries a timestamp and its source; a sidecar's lines carry its
+//! name too ([`Console::named`]). [`Console`] is the handle producers hold; [`Console::pump`] is the writer loop that owns the port.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -117,6 +117,8 @@ struct Shared {
 #[derive(Clone)]
 pub struct Console {
     shared: Arc<Shared>,
+    /// The sidecar this handle writes for.
+    sidecar: Option<Arc<str>>,
 }
 
 impl fmt::Debug for Console {
@@ -134,6 +136,7 @@ impl Console {
 
     pub fn with_timestamps(capacity: usize, clock: Box<dyn Timestamps>) -> Self {
         Console {
+            sidecar: None,
             shared: Arc::new(Shared {
                 mirror: Mutex::new(Mirror::Undecided(Vec::new())),
                 state: Mutex::new(State {
@@ -150,6 +153,15 @@ impl Console {
         }
     }
 
+    /// A handle on the same console for the sidecar `name`: its messages
+    /// and its container's lines say so.
+    pub fn named(&self, name: &str) -> Console {
+        Console {
+            shared: self.shared.clone(),
+            sidecar: Some(name.into()),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panicking producer must not silence the console.
         self.shared
@@ -159,7 +171,13 @@ impl Console {
     }
 
     fn format_line(&self, source: Source, text: &str) -> String {
-        let mut line = format!("{} {}: {}", self.shared.clock.now(), source.as_str(), text);
+        let now = self.shared.clock.now();
+        let source = source.as_str();
+        let mut line = match &self.sidecar {
+            // `/` is in no sidecar's name: the two cannot be confused.
+            Some(name) => format!("{now} {name}/{source}: {text}"),
+            None => format!("{now} {source}: {text}"),
+        };
         line = one_line(&line);
         line.push('\n');
         line
@@ -167,7 +185,15 @@ impl Console {
 
     /// Writes one of the supervisor's own messages. It is never dropped.
     pub fn supervisor(&self, text: &str) {
-        let line = self.format_line(Source::Supervisor, text);
+        let about;
+        let text = match &self.sidecar {
+            Some(name) => {
+                about = format!("sidecar {name}: {text}");
+                about.as_str()
+            }
+            None => text,
+        };
+        let line = self.own_line(text);
         self.lock().supervisor.push_back(line);
         self.shared.wake.notify_one();
         match &mut *self.lock_mirror() {
@@ -175,6 +201,15 @@ impl Console {
             Mirror::Undecided(_) | Mirror::Off => {}
             Mirror::To(mirror) => mirror(&one_line(text)),
         }
+    }
+
+    /// A line of the supervisor's own, whoever it is about.
+    fn own_line(&self, text: &str) -> String {
+        let main = Console {
+            shared: self.shared.clone(),
+            sidecar: None,
+        };
+        main.format_line(Source::Supervisor, text)
     }
 
     fn lock_mirror(&self) -> MutexGuard<'_, Mirror> {
@@ -229,10 +264,7 @@ impl Console {
         }
         if state.dropped > 0 && state.container.is_empty() {
             let n = std::mem::take(&mut state.dropped);
-            return Some(self.format_line(
-                Source::Supervisor,
-                &format!("[… {n} bytes of container output dropped]"),
-            ));
+            return Some(self.own_line(&format!("[… {n} bytes of container output dropped]")));
         }
         let line = state.container.pop_front()?;
         state.container_bytes -= line.len();
@@ -381,6 +413,19 @@ mod tests {
         c.supervisor("after");
         c.container(Source::Stdout, "not the supervisor's");
         assert_eq!(*heard.lock().unwrap(), ["before it", "after"]);
+    }
+
+    #[test]
+    fn a_sidecars_lines_carry_its_name() {
+        let c = console(1024);
+        let proxy = c.named("proxy");
+        proxy.supervisor("starting");
+        proxy.container(Source::Stdout, "hello");
+        c.container(Source::Stdout, "main's");
+        assert_eq!(
+            drained(&c),
+            "T supervisor: sidecar proxy: starting\nT proxy/stdout: hello\nT stdout: main's\n"
+        );
     }
 
     #[test]

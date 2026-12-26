@@ -15,13 +15,16 @@ use serde_json::{Map, Value};
 
 use super::model::{
     ContainerConfig, EnvValue, File, FileSource, ImageConfig, ImageRef, LogGroup, ObjectRef,
-    RestartPolicy, SecretRef, User, VolumeMount,
+    RestartPolicy, SecretRef, Sidecar, User, VolumeMount,
 };
 
-/// The schema versions this supervisor understands. `logging` is of the
-/// latter only.
+/// The schema versions this supervisor understands: each adds fields to the
+/// one before.
 const FIRST_SCHEMA_VERSION: u64 = 1;
-const LOGGING_SCHEMA_VERSION: u64 = 2;
+/// The first with `sidecars`.
+const SIDECARS_SCHEMA_VERSION: u64 = 2;
+/// The first with `logging`, and the newest.
+const LOGGING_SCHEMA_VERSION: u64 = 3;
 
 const DEFAULT_RESTART_POLICY: RestartPolicy = RestartPolicy::Always;
 const DEFAULT_FILE_MODE: u32 = 0o444;
@@ -29,6 +32,10 @@ const DEFAULT_FILE_MODE: u32 = 0o444;
 const MAX_ARGV: usize = 64;
 const MAX_FILES: usize = 32;
 const MAX_VOLUME_MOUNTS: usize = 8;
+pub const MAX_SIDECARS: usize = 4;
+const MAX_NAME_CHARS: usize = 63;
+/// The main container's name in the journal; no sidecar may take it.
+pub const MAIN_NAME: &str = "main";
 
 /// Why the supervisor does not start anything. Each is written to the
 /// console; none of them ends the process.
@@ -55,7 +62,7 @@ impl fmt::Display for Refusal {
             Refusal::UnknownSchemaVersion(version) => write!(
                 f,
                 "refusing to start: schema version {version} is not known to this supervisor \
-                 (it knows versions {FIRST_SCHEMA_VERSION} and {LOGGING_SCHEMA_VERSION}); the \
+                 (it knows versions {FIRST_SCHEMA_VERSION} to {LOGGING_SCHEMA_VERSION}); the \
                  image needs a newer supervisor"
             ),
             Refusal::Invalid { field, reason } => {
@@ -137,7 +144,7 @@ pub fn parse_image_config(body: &[u8]) -> Result<ImageConfig, Refusal> {
         return Err(Refusal::NotContainerFamily(family.to_string()));
     }
     let version = root.required("schemaVersion")?;
-    let Some(version @ (FIRST_SCHEMA_VERSION | LOGGING_SCHEMA_VERSION)) = version.as_u64() else {
+    let Some(version @ FIRST_SCHEMA_VERSION..=LOGGING_SCHEMA_VERSION) = version.as_u64() else {
         let shown = match version {
             Value::Number(n) => n.to_string(),
             _ => "(not a number)".to_string(),
@@ -149,10 +156,12 @@ pub fn parse_image_config(body: &[u8]) -> Result<ImageConfig, Refusal> {
     let config = root.required("config")?;
     let config = Obj::new("config", config)?;
     let container = parse_container(&config, version, defaults)?;
+    let sidecars = parse_sidecars(&config, defaults)?;
     let log_group = parse_logging(&config)?;
     Ok(ImageConfig {
         image_family: family.to_string(),
         container,
+        sidecars,
         log_group,
     })
 }
@@ -177,28 +186,52 @@ fn parse_logging(config: &Obj) -> Result<Option<LogGroup>, Refusal> {
         .transpose()
 }
 
+/// The fields a sidecar has as the main container does.
+const SHARED_FIELDS: [&str; 8] = [
+    "image",
+    "command",
+    "args",
+    "env",
+    "files",
+    "workingDir",
+    "user",
+    "registryCredentials",
+];
+
 fn parse_container(
     config: &Obj,
     version: u64,
     defaults: Defaults,
 ) -> Result<ContainerConfig, Refusal> {
-    let mut fields = vec![
-        "image",
-        "command",
-        "args",
-        "env",
-        "files",
-        "volumeMounts",
-        "workingDir",
-        "user",
-        "restartPolicy",
-        "registryCredentials",
-    ];
+    let mut fields = SHARED_FIELDS.to_vec();
+    fields.extend(["volumeMounts", "restartPolicy"]);
+    if version >= SIDECARS_SCHEMA_VERSION {
+        fields.push("sidecars");
+    }
     if version >= LOGGING_SCHEMA_VERSION {
         fields.push("logging");
     }
     config.only(&fields)?;
 
+    let restart_policy = match config.optional_str("restartPolicy")? {
+        None => defaults.restart_policy,
+        Some(policy) => restart_policy(policy).ok_or_else(|| {
+            invalid(
+                config.child("restartPolicy"),
+                "must be ALWAYS, ON_FAILURE or NEVER",
+            )
+        })?,
+    };
+    Ok(ContainerConfig {
+        volume_mounts: parse_volume_mounts(config)?,
+        restart_policy,
+        ..parse_shared(config, defaults)?
+    })
+}
+
+/// The [`SHARED_FIELDS`] of the main container or of a sidecar, with no
+/// volumes and restarted on every exit.
+fn parse_shared(config: &Obj, defaults: Defaults) -> Result<ContainerConfig, Refusal> {
     let image = parse_image_ref(config.required_str("image")?)
         .ok_or_else(|| invalid(config.child("image"), "is not a valid image reference"))?;
 
@@ -210,15 +243,6 @@ fn parse_container(
         .optional_str("user")?
         .map(|user| parse_user(&config.child("user"), user))
         .transpose()?;
-    let restart_policy = match config.optional_str("restartPolicy")? {
-        None => defaults.restart_policy,
-        Some(policy) => restart_policy(policy).ok_or_else(|| {
-            invalid(
-                config.child("restartPolicy"),
-                "must be ALWAYS, ON_FAILURE or NEVER",
-            )
-        })?,
-    };
     let registry_credentials = config
         .optional_str("registryCredentials")?
         .map(|reference| secret_version(&config.child("registryCredentials"), reference))
@@ -230,12 +254,55 @@ fn parse_container(
         args: config.optional_strings("args", MAX_ARGV)?,
         env: parse_env(config)?,
         files: parse_files(config, defaults)?,
-        volume_mounts: parse_volume_mounts(config)?,
+        volume_mounts: Vec::new(),
         working_dir,
         user,
-        restart_policy,
+        restart_policy: RestartPolicy::Always,
         registry_credentials,
     })
+}
+
+/// The `sidecars`, which [`parse_container`] has accepted as a field of this
+/// schema version.
+fn parse_sidecars(config: &Obj, defaults: Defaults) -> Result<Vec<Sidecar>, Refusal> {
+    let mut fields = SHARED_FIELDS.to_vec();
+    fields.push("name");
+    let mut names = BTreeSet::new();
+    config
+        .optional_objs("sidecars", MAX_SIDECARS)?
+        .iter()
+        .map(|entry| {
+            entry.only(&fields)?;
+            let field = entry.child("name");
+            let name = sidecar_name(&field, entry.required_str("name")?)?;
+            if !names.insert(name.clone()) {
+                return Err(invalid(field, "is used by another sidecar"));
+            }
+            Ok(Sidecar {
+                name,
+                container: parse_shared(entry, defaults)?,
+            })
+        })
+        .collect()
+}
+
+/// A sidecar's name is a file name, and a part of journal entries and console
+/// lines, which a control character would break.
+fn sidecar_name(field: &str, name: &str) -> Result<String, Refusal> {
+    if name.is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || matches!(name, "." | "..")
+        || name.chars().any(|c| c == '/' || c.is_control())
+    {
+        return Err(invalid(
+            field,
+            "must be a file name of at most 63 characters, without control characters",
+        ));
+    }
+    if name == MAIN_NAME {
+        return Err(invalid(field, "is the main container's"));
+    }
+    Ok(name.to_string())
 }
 
 fn parse_env(config: &Obj) -> Result<BTreeMap<String, EnvValue>, Refusal> {
@@ -736,12 +803,13 @@ mod tests {
     #[test]
     fn an_unknown_schema_version_is_refused_before_the_config_is_read() {
         let body = serde_json::to_vec(&json!({
-            "imageFamily": FAMILY, "schemaVersion": 3, "config": "something new",
+            "imageFamily": FAMILY, "schemaVersion": 4, "config": "something new",
         }))
         .unwrap();
         let refusal = parse_image_config(&body).unwrap_err();
-        assert_eq!(refusal, Refusal::UnknownSchemaVersion("3".into()));
-        assert!(refusal.to_string().contains("version 3"));
+        assert_eq!(refusal, Refusal::UnknownSchemaVersion("4".into()));
+        assert!(refusal.to_string().contains("version 4"));
+        assert!(refusal.to_string().contains("versions 1 to 3"));
     }
 
     fn parse_version(version: u64, config: Value) -> Result<ImageConfig, Refusal> {
@@ -757,9 +825,9 @@ mod tests {
                              logGroups/web.prod";
 
     #[test]
-    fn version_2_names_a_log_group() {
+    fn version_3_names_a_log_group() {
         let config = parse_version(
-            2,
+            3,
             json!({ "image": "nginx", "logging": { "log_group": LOG_GROUP } }),
         )
         .unwrap();
@@ -770,7 +838,7 @@ mod tests {
             json!({ "image": "nginx", "logging": {} }),
             json!({ "image": "nginx", "logging": null }),
         ] {
-            assert_eq!(parse_version(2, without).unwrap().log_group, None);
+            assert_eq!(parse_version(3, without).unwrap().log_group, None);
         }
     }
 
@@ -785,9 +853,10 @@ mod tests {
             }
         };
         assert_eq!(refused(1, &logging), "config.logging");
-        assert_eq!(refused(2, &json!("x")), "config.logging");
+        assert_eq!(refused(2, &logging), "config.logging");
+        assert_eq!(refused(3, &json!("x")), "config.logging");
         assert_eq!(
-            refused(2, &json!({ "level": "info" })),
+            refused(3, &json!({ "level": "info" })),
             "config.logging.level"
         );
         for name in [
@@ -799,10 +868,130 @@ mod tests {
             "//observability.origincloudapis.eu/projects/p/regions/r/logGroups/g\r\nx: y",
         ] {
             assert_eq!(
-                refused(2, &json!({ "log_group": name })),
+                refused(3, &json!({ "log_group": name })),
                 "config.logging.log_group"
             );
         }
+    }
+
+    fn refused_field(version: u64, config: Value) -> String {
+        match parse_version(version, config.clone()) {
+            Err(Refusal::Invalid { field, .. }) => field,
+            other => panic!("version {version}, {config}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_schema_version_has_its_fields() {
+        let sidecars = json!([{ "name": "proxy", "image": "nginx" }]);
+        let logging = json!({ "log_group": LOG_GROUP });
+        let with_sidecars = json!({ "image": "nginx", "sidecars": sidecars });
+        let with_logging = json!({ "image": "nginx", "logging": logging });
+        let both = json!({ "image": "nginx", "sidecars": sidecars, "logging": logging });
+
+        assert_eq!(refused_field(1, with_sidecars.clone()), "config.sidecars");
+        assert_eq!(refused_field(1, with_logging.clone()), "config.logging");
+        assert_eq!(refused_field(2, with_logging), "config.logging");
+        assert_eq!(refused_field(2, both.clone()), "config.logging");
+        for version in [2, 3] {
+            let config = parse_version(version, with_sidecars.clone()).unwrap();
+            assert_eq!(config.sidecars.len(), 1);
+            assert_eq!(config.log_group, None);
+        }
+        let config = parse_version(3, both).unwrap();
+        assert_eq!(config.sidecars.len(), 1);
+        assert!(config.log_group.is_some());
+    }
+
+    #[test]
+    fn no_sidecars_and_an_empty_list_are_the_same() {
+        for config in [
+            json!({ "image": "nginx" }),
+            json!({ "image": "nginx", "sidecars": [] }),
+            json!({ "image": "nginx", "sidecars": null }),
+        ] {
+            assert_eq!(parse_version(2, config).unwrap().sidecars, []);
+        }
+    }
+
+    #[test]
+    fn a_sidecar_has_the_main_containers_fields_but_no_volumes_and_no_policy() {
+        let secret = "//secretmanager.origincloudapis.eu/projects/p/regions/r/secrets/s/versions/1";
+        let config = parse_version(
+            2,
+            json!({ "image": "app", "restartPolicy": "NEVER", "sidecars": [
+                { "name": "proxy", "image": "docker.io/library/proxy:3.4",
+                  "command": ["/proxy"], "args": ["-v"], "env": { "UPSTREAM": "u" },
+                  "files": [{ "path": "/c", "content": "x" }], "user": "5:6",
+                  "workingDir": "/srv", "registryCredentials": secret },
+                { "name": "second one", "image": "nginx" },
+            ] }),
+        )
+        .unwrap();
+        let [proxy, second] = &config.sidecars[..] else {
+            panic!("{:?}", config.sidecars);
+        };
+        assert_eq!(proxy.name, "proxy");
+        assert_eq!(proxy.container.image.repository, "library/proxy");
+        assert_eq!(proxy.container.command, Some(vec!["/proxy".to_string()]));
+        assert_eq!(proxy.container.args, Some(vec!["-v".to_string()]));
+        assert_eq!(proxy.container.env.len(), 1);
+        assert_eq!(proxy.container.files[0].mode, DEFAULT_FILE_MODE);
+        let user = User {
+            uid: 5,
+            gid: Some(6),
+        };
+        assert_eq!(proxy.container.user, Some(user));
+        assert_eq!(proxy.container.working_dir.as_deref(), Some("/srv"));
+        assert!(proxy.container.registry_credentials.is_some());
+        assert_eq!(second.name, "second one");
+        assert_eq!(second.container.restart_policy, RestartPolicy::Always);
+        assert_eq!(config.container.restart_policy, RestartPolicy::Never);
+    }
+
+    #[test]
+    fn a_sidecar_that_cannot_be_is_refused_with_the_field_named() {
+        let with = |key: &str, value: Value| {
+            let mut entry = json!({ "name": "a", "image": "nginx" });
+            entry[key] = value;
+            json!({ "image": "nginx", "sidecars": [entry] })
+        };
+        for (key, value) in [
+            ("volumeMounts", json!([])),
+            ("restartPolicy", json!("ALWAYS")),
+            ("sidecars", json!([])),
+            ("bogus", json!(1)),
+            ("name", Value::Null),
+            ("name", json!("")),
+            ("name", json!(".")),
+            ("name", json!("..")),
+            ("name", json!("a/b")),
+            ("name", json!("a\nb")),
+            ("name", json!("main")),
+            ("name", json!("n".repeat(64))),
+            ("image", Value::Null),
+            ("user", json!("root")),
+        ] {
+            assert_eq!(
+                refused_field(2, with(key, value)),
+                format!("config.sidecars[0].{key}")
+            );
+        }
+        assert!(parse_version(2, with("name", json!("n".repeat(63)))).is_ok());
+
+        let many = |count: usize| {
+            let list: Vec<Value> = (0..count)
+                .map(|n| json!({ "name": format!("s{n}"), "image": "nginx" }))
+                .collect();
+            json!({ "image": "nginx", "sidecars": list })
+        };
+        assert_eq!(parse_version(2, many(4)).unwrap().sidecars.len(), 4);
+        assert_eq!(refused_field(2, many(5)), "config.sidecars");
+        let twice = json!({ "name": "a", "image": "nginx" });
+        assert_eq!(
+            refused_field(2, json!({ "image": "nginx", "sidecars": [twice, twice] })),
+            "config.sidecars[1].name"
+        );
     }
 
     #[test]

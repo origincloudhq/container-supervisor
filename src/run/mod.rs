@@ -1,4 +1,4 @@
-//! Running the container: the one container of the instance, started afresh
+//! Running a container, the instance's main one or a sidecar: started afresh
 //! through containerd, its output sent to journald and the serial console.
 //!
 //! [`run_container`] does one start, from the image in the content store to
@@ -52,8 +52,14 @@ use output::{LineSink, Reader, Stream, open_fifo};
 use spec::{Bind, SpecInput, build_spec, merge_env, process_args};
 use user::{resolve_user, user_spec};
 
-/// The container's id, its snapshot's key. There is only ever one.
+/// The main container's id, its snapshot's key.
 pub const CONTAINER_ID: &str = "origin-container";
+
+/// The id of the sidecar at `index` of the block's list. Not its name, which
+/// containerd may not take as an id.
+pub fn sidecar_id(index: usize) -> String {
+    format!("origin-sidecar-{index}")
+}
 
 #[derive(Debug)]
 pub struct RunError(String);
@@ -82,10 +88,13 @@ impl From<image_config::ImageError> for RunError {
     }
 }
 
-/// Where a run keeps its files on the host. All of it is under `/run`: none
-/// of it survives a reboot, none of it may.
+/// What a run of one container has for its own: its id and where it keeps its
+/// files on the host. All of those are under `/run`: none of them survives a
+/// reboot, none of them may.
 #[derive(Clone, Debug)]
 pub struct RunPaths {
+    /// The container's id in containerd.
+    pub id: String,
     /// containerd's socket.
     pub socket: PathBuf,
     /// The tmpfs for the block's inline files.
@@ -106,6 +115,7 @@ pub struct RunPaths {
 impl Default for RunPaths {
     fn default() -> Self {
         RunPaths {
+            id: CONTAINER_ID.to_string(),
             socket: crate::image::containerd::SOCKET.into(),
             files: "/run/origin/files".into(),
             io: "/run/origin/io".into(),
@@ -116,6 +126,46 @@ impl Default for RunPaths {
                 .unwrap_or_else(|_| "/usr/bin/origin-container-supervisor".into()),
         }
     }
+}
+
+impl RunPaths {
+    /// The paths of the sidecar at `index`, beside these, the main
+    /// container's: what containers write or mount is each one's own.
+    pub fn sidecar(&self, index: usize) -> RunPaths {
+        let dir = self
+            .files
+            .parent()
+            .unwrap_or(Path::new("/run/origin"))
+            .join("sidecars")
+            .join(index.to_string());
+        RunPaths {
+            id: sidecar_id(index),
+            files: dir.join("files"),
+            io: dir.join("io"),
+            probe: dir.join("probe"),
+            ..self.clone()
+        }
+    }
+}
+
+/// Removes what earlier runs of the supervisor left of the containers `ids`,
+/// whether or not the block still has them.
+pub fn remove_leftovers(socket: &Path, ids: &[String], console: &Console) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let Ok(runtime) = runtime else { return };
+    runtime.block_on(async {
+        // Without containerd the start that follows says why.
+        let Ok(containerd) = Containerd::connect(socket).await else {
+            return;
+        };
+        for id in ids {
+            if let Err(error) = containerd.remove_previous(id).await {
+                console.supervisor(&format!("cannot remove what was left of {id}: {error}"));
+            }
+        }
+    });
 }
 
 /// The binds of the volumes, `resolv.conf` and `hosts`.
@@ -158,7 +208,7 @@ impl Sources {
     }
 }
 
-/// One start of the container, up to its exit. Answers the exit code.
+/// One start of the main container, up to its exit. Answers the exit code.
 pub fn run_container(
     config: &ContainerConfig,
     image: &PinnedImage,
@@ -168,12 +218,41 @@ pub fn run_container(
     shutdown: &Shutdown,
     sources: &Arc<Sources>,
 ) -> Result<u32, RunError> {
+    let started = || {
+        if shutdown.requested() {
+            // The OS began shutting down while the container was being made,
+            // too early for the thread that got the signal to find its task:
+            // stop it from here, on a thread of its own.
+            let (socket, console) = (paths.socket.clone(), console.clone());
+            thread::spawn(move || {
+                stop::stop_container(&socket, &SystemClock::new(), &console);
+            });
+        }
+    };
+    run_one(
+        config, image, paths, sink, console, shutdown, sources, &started,
+    )
+}
+
+/// [`run_container`] for any container: `started` is called once its process
+/// runs.
+#[allow(clippy::too_many_arguments)]
+pub fn run_one(
+    config: &ContainerConfig,
+    image: &PinnedImage,
+    paths: &RunPaths,
+    sink: Arc<dyn LineSink>,
+    console: &Console,
+    shutdown: &Shutdown,
+    sources: &Arc<Sources>,
+    started: &dyn Fn(),
+) -> Result<u32, RunError> {
     let secrets = fetch(config, paths, sources, shutdown)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(RunError::other)?;
-    runtime.block_on(run(config, image, paths, sink, console, shutdown, &secrets))
+    runtime.block_on(run(config, image, paths, sink, console, &secrets, started))
 }
 
 /// The block's secrets, and its objects put on the tmpfs, on a thread of
@@ -231,19 +310,19 @@ async fn run(
     paths: &RunPaths,
     sink: Arc<dyn LineSink>,
     console: &Console,
-    shutdown: &Shutdown,
     secrets: &Secrets,
+    started: &dyn Fn(),
 ) -> Result<u32, RunError> {
     let containerd = Containerd::connect(&paths.socket).await?;
 
     console.supervisor("removing what an earlier start of the container left");
-    containerd.remove_previous(CONTAINER_ID).await?;
+    containerd.remove_previous(&paths.id).await?;
 
     let name = image.pinned.to_string();
     let settings = containerd.image_settings(&name).await?;
     let parent = image_config::chain_id(&settings.diff_ids)
         .ok_or_else(|| RunError::new(format!("image {name} has no layers")))?;
-    let mounts = containerd.prepare_snapshot(CONTAINER_ID, &parent).await?;
+    let mounts = containerd.prepare_snapshot(&paths.id, &parent).await?;
 
     let (passwd, group) = host::read_user_database(&mounts, &paths.probe)
         .map_err(|error| RunError::new(format!("cannot read the image's users: {error}")))?;
@@ -296,25 +375,15 @@ async fn run(
     let (stdout_path, stderr_path) = (paths.io.join("stdout"), paths.io.join("stderr"));
     let readers = open_readers(&paths.io, &stdout_path, &stderr_path, &sink)?;
 
-    containerd
-        .create_container(CONTAINER_ID, &name, &spec)
-        .await?;
+    containerd.create_container(&paths.id, &name, &spec).await?;
     console.supervisor(&format!("starting the container from {name}"));
-    let started = containerd
-        .start_task(CONTAINER_ID, mounts, &stdout_path, &stderr_path)
-        .await;
-    let exit = match started {
+    let exit = match containerd
+        .start_task(&paths.id, mounts, &stdout_path, &stderr_path)
+        .await
+    {
         Ok(()) => {
-            if shutdown.requested() {
-                // The OS began shutting down while the container was being
-                // made, too early for the thread that got the signal to find
-                // its task: stop it from here, on a thread of its own.
-                let (socket, console) = (paths.socket.clone(), console.clone());
-                std::thread::spawn(move || {
-                    stop::stop_container(&socket, &SystemClock::new(), &console);
-                });
-            }
-            containerd.wait_and_delete_task(CONTAINER_ID).await
+            started();
+            containerd.wait_and_delete_task(&paths.id).await
         }
         Err(error) => Err(error),
     };
