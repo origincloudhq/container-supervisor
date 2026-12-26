@@ -21,6 +21,8 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # Usually 2 to 5 minutes.
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,6 +117,8 @@ jobs:
   # scripts are clean.
   release:
     runs-on: ubuntu-24.04
+    # Usually a few minutes.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
