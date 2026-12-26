@@ -1,4 +1,4 @@
-//! The domain model of schema versions 1 and 2 of the container OS family.
+//! The domain model of schema versions 1 to 3 of the container OS family.
 //!
 //! These types are what the rest of the supervisor works with. They are
 //! built from the metadata service's JSON by [`super::parse`], which owns
@@ -220,7 +220,16 @@ pub struct ContainerConfig {
     pub registry_credentials: Option<SecretRef>,
 }
 
-/// The log group the instance's logs are shipped to (schema version 2).
+/// A container that runs beside the main one. It has neither `volumeMounts` nor
+/// `restartPolicy`: its `volume_mounts` are empty and its policy is `ALWAYS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sidecar {
+    /// A file name, different from every other sidecar's and not `main`.
+    pub name: String,
+    pub container: ContainerConfig,
+}
+
+/// The log group the instance's logs are shipped to (schema version 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogGroup {
     name: String,
@@ -268,6 +277,8 @@ impl LogGroup {
 pub struct ImageConfig {
     pub image_family: String,
     pub container: ContainerConfig,
+    /// In the order they start.
+    pub sidecars: Vec<Sidecar>,
     /// `logging.log_group`; nothing is shipped without it.
     pub log_group: Option<LogGroup>,
 }

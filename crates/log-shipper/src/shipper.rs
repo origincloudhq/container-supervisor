@@ -533,6 +533,11 @@ fn record(entry: Entry) -> LogRecord {
     if let Some(stream) = entry.stream {
         record.attributes.push(attribute("log.iostream", stream));
     }
+    if let Some(container) = entry.container {
+        record
+            .attributes
+            .push(attribute("container.name", container));
+    }
     record
 }
 

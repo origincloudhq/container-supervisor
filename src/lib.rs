@@ -13,5 +13,6 @@ pub mod metadata;
 pub mod objects;
 pub mod run;
 pub mod secrets;
+pub mod sidecars;
 pub mod supervise;
 pub mod volumes;

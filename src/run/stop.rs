@@ -61,50 +61,54 @@ pub fn stop(task: &impl Task, grace: Duration, clock: &impl Clock, console: &Con
     }
 }
 
-/// The task in containerd, on a runtime of its own so that it can be
-/// stopped from any thread while another one waits for it.
-struct ContainerdTask {
+/// The task of one container in containerd, on a runtime of its own so that it
+/// can be stopped from any thread while another one waits for it.
+pub struct ContainerdTask {
     runtime: tokio::runtime::Runtime,
     containerd: Containerd,
+    id: String,
+}
+
+impl ContainerdTask {
+    pub fn connect(socket: &Path, id: &str) -> Result<Self, RunError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(RunError::other)?;
+        let containerd = runtime.block_on(Containerd::connect(socket))?;
+        Ok(ContainerdTask {
+            runtime,
+            containerd,
+            id: id.to_string(),
+        })
+    }
 }
 
 impl Task for ContainerdTask {
     fn terminate(&self) -> Result<(), RunError> {
-        self.runtime.block_on(self.containerd.signal_task(
-            CONTAINER_ID,
-            libc::SIGTERM as u32,
-            false,
-        ))
+        self.runtime.block_on(
+            self.containerd
+                .signal_task(&self.id, libc::SIGTERM as u32, false),
+        )
     }
 
     fn running(&self) -> Result<bool, RunError> {
         self.runtime
-            .block_on(self.containerd.task_running(CONTAINER_ID))
+            .block_on(self.containerd.task_running(&self.id))
     }
 
     fn kill(&self) -> Result<(), RunError> {
         self.runtime.block_on(
             self.containerd
-                .signal_task(CONTAINER_ID, libc::SIGKILL as u32, true),
+                .signal_task(&self.id, libc::SIGKILL as u32, true),
         )
     }
 }
 
-/// Stops the container through containerd's socket. Blocks until the
+/// Stops the main container through containerd's socket. Blocks until the
 /// sequence is done.
 pub fn stop_container(socket: &Path, clock: &impl Clock, console: &Console) {
-    let task = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(RunError::other)
-        .and_then(|runtime| {
-            let containerd = runtime.block_on(Containerd::connect(socket))?;
-            Ok(ContainerdTask {
-                runtime,
-                containerd,
-            })
-        });
-    match task {
+    match ContainerdTask::connect(socket, CONTAINER_ID) {
         Ok(task) => stop(&task, GRACE, clock, console),
         Err(error) => console.supervisor(&format!("cannot stop the container: {error}")),
     }

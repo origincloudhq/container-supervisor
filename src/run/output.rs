@@ -3,7 +3,7 @@
 //! containerd's shim writes each stream into a FIFO the supervisor made.
 //! One thread per stream reads it, cuts it into lines and hands every line to
 //! a [`LineSink`]. The sink of the real run writes each line to journald, with
-//! the stream as a field, and to the serial console through its bounded
+//! the stream and the container's name as fields, and to the serial console through its bounded
 //! buffer, prefixed with the stream.
 
 use std::fs::{File, OpenOptions};
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::config::MAIN_NAME;
 use crate::console::{Console, Source};
 
 /// A line is cut here when the container does not end it: one journal entry
@@ -97,6 +98,8 @@ pub struct Journal {
     socket: UnixDatagram,
     path: PathBuf,
     identifier: String,
+    /// `CONTAINER_NAME` of the container's lines.
+    container: String,
     failed: Mutex<Option<String>>,
 }
 
@@ -108,8 +111,15 @@ impl Journal {
             socket: UnixDatagram::unbound()?,
             path: path.into(),
             identifier: identifier.to_string(),
+            container: MAIN_NAME.to_string(),
             failed: Mutex::new(None),
         })
+    }
+
+    /// The same journal for the lines of the sidecar `name`.
+    pub fn of_sidecar(mut self, name: &str) -> Self {
+        self.container = name.to_string();
+        self
     }
 
     /// The datagram for one line.
@@ -123,6 +133,8 @@ impl Journal {
         entry.extend_from_slice(self.identifier.as_bytes());
         entry.extend_from_slice(b"\nCONTAINER_STREAM=");
         entry.extend_from_slice(stream.as_str().as_bytes());
+        entry.extend_from_slice(b"\nCONTAINER_NAME=");
+        entry.extend_from_slice(self.container.as_bytes());
         entry.push(b'\n');
         entry
     }
@@ -311,12 +323,12 @@ mod tests {
         assert_eq!(
             String::from_utf8(entry).unwrap(),
             "MESSAGE=boom\nPRIORITY=3\nSYSLOG_IDENTIFIER=origin-container\n\
-             CONTAINER_STREAM=stderr\n"
+             CONTAINER_STREAM=stderr\nCONTAINER_NAME=main\n"
         );
         let entry = journal.entry(Stream::Stdout, b"hi");
-        assert!(entry.ends_with(
-            b"PRIORITY=6\nSYSLOG_IDENTIFIER=origin-container\nCONTAINER_STREAM=stdout\n"
-        ));
+        assert!(entry.ends_with(b"CONTAINER_STREAM=stdout\nCONTAINER_NAME=main\n"));
+        let entry = journal.of_sidecar("proxy").entry(Stream::Stdout, b"hi");
+        assert!(entry.ends_with(b"\nCONTAINER_NAME=proxy\n"));
     }
 
     #[test]
