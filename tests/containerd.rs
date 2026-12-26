@@ -972,7 +972,7 @@ fn runs_sidecars_beside_the_main_container() {
     // A server on loopback, and as PID 1 it has to handle `SIGTERM` itself.
     let mut server = sidecar(
         "server",
-        "no-such-tag",
+        TAG,
         "mkdir /tmp/www && cp /etc/answer /tmp/www/answer \
          && httpd -p 127.0.0.1:18099 -h /tmp/www \
          && trap 'echo server-stops; exit 0' TERM; while :; do sleep 0.1; done",
@@ -1083,7 +1083,7 @@ fn a_sidecar_whose_image_cannot_be_pulled_holds_back_what_comes_after() {
     let waits = "trap 'exit 0' TERM; while :; do sleep 0.1; done";
     let sidecars = sidecars(
         vec![
-            sidecar("first", "no-such-tag", waits),
+            sidecar("first", TAG, waits),
             sidecar("second", "no-such-tag", waits),
         ],
         dir.path(),
