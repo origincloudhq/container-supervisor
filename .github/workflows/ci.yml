@@ -48,6 +48,12 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      # The log shipper reads the journal through journalctl: the runner's.
+      - name: Read the journal
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" "$(command -v cargo)" test --locked \
+            -p origin-log-shipper --test journald -- --ignored
+
       # The run part is tested against a real containerd: the release below,
       # started on a socket of its own, next to the runner's Docker. runc is
       # the runner's.

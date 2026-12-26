@@ -14,12 +14,14 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use super::model::{
-    ContainerConfig, EnvValue, File, FileSource, ImageConfig, ImageRef, ObjectRef, RestartPolicy,
-    SecretRef, User, VolumeMount,
+    ContainerConfig, EnvValue, File, FileSource, ImageConfig, ImageRef, LogGroup, ObjectRef,
+    RestartPolicy, SecretRef, User, VolumeMount,
 };
 
-/// The schema version this supervisor understands.
-pub const SUPPORTED_SCHEMA_VERSION: u64 = 1;
+/// The schema versions this supervisor understands. `logging` is of the
+/// latter only.
+const FIRST_SCHEMA_VERSION: u64 = 1;
+const LOGGING_SCHEMA_VERSION: u64 = 2;
 
 const DEFAULT_RESTART_POLICY: RestartPolicy = RestartPolicy::Always;
 const DEFAULT_FILE_MODE: u32 = 0o444;
@@ -53,8 +55,8 @@ impl fmt::Display for Refusal {
             Refusal::UnknownSchemaVersion(version) => write!(
                 f,
                 "refusing to start: schema version {version} is not known to this supervisor \
-                 (it knows version {SUPPORTED_SCHEMA_VERSION}); the image needs a newer \
-                 supervisor"
+                 (it knows versions {FIRST_SCHEMA_VERSION} and {LOGGING_SCHEMA_VERSION}); the \
+                 image needs a newer supervisor"
             ),
             Refusal::Invalid { field, reason } => {
                 write!(
@@ -135,25 +137,52 @@ pub fn parse_image_config(body: &[u8]) -> Result<ImageConfig, Refusal> {
         return Err(Refusal::NotContainerFamily(family.to_string()));
     }
     let version = root.required("schemaVersion")?;
-    if version.as_u64() != Some(SUPPORTED_SCHEMA_VERSION) {
+    let Some(version @ (FIRST_SCHEMA_VERSION | LOGGING_SCHEMA_VERSION)) = version.as_u64() else {
         let shown = match version {
             Value::Number(n) => n.to_string(),
             _ => "(not a number)".to_string(),
         };
         return Err(Refusal::UnknownSchemaVersion(shown));
-    }
+    };
 
     let defaults = Defaults::from_schema(root.get("schema"))?;
     let config = root.required("config")?;
-    let container = parse_container(&Obj::new("config", config)?, defaults)?;
+    let config = Obj::new("config", config)?;
+    let container = parse_container(&config, version, defaults)?;
+    let log_group = parse_logging(&config)?;
     Ok(ImageConfig {
         image_family: family.to_string(),
         container,
+        log_group,
     })
 }
 
-fn parse_container(config: &Obj, defaults: Defaults) -> Result<ContainerConfig, Refusal> {
-    config.only(&[
+/// The `log_group` of `logging`, which [`parse_container`] has accepted as a
+/// field of this schema version.
+fn parse_logging(config: &Obj) -> Result<Option<LogGroup>, Refusal> {
+    let Some(logging) = config.optional_obj("logging")? else {
+        return Ok(None);
+    };
+    logging.only(&["log_group"])?;
+    logging
+        .optional_str("log_group")?
+        .map(|name| {
+            LogGroup::new(name).ok_or_else(|| {
+                invalid(
+                    logging.child("log_group"),
+                    "must be a log group's full name",
+                )
+            })
+        })
+        .transpose()
+}
+
+fn parse_container(
+    config: &Obj,
+    version: u64,
+    defaults: Defaults,
+) -> Result<ContainerConfig, Refusal> {
+    let mut fields = vec![
         "image",
         "command",
         "args",
@@ -164,7 +193,11 @@ fn parse_container(config: &Obj, defaults: Defaults) -> Result<ContainerConfig, 
         "user",
         "restartPolicy",
         "registryCredentials",
-    ])?;
+    ];
+    if version >= LOGGING_SCHEMA_VERSION {
+        fields.push("logging");
+    }
+    config.only(&fields)?;
 
     let image = parse_image_ref(config.required_str("image")?)
         .ok_or_else(|| invalid(config.child("image"), "is not a valid image reference"))?;
@@ -467,7 +500,7 @@ impl<'a> Obj<'a> {
             if !known.contains(&key.as_str()) {
                 return Err(Refusal::Invalid {
                     field: self.child(key),
-                    reason: "is not a field of schema version 1",
+                    reason: "is not a field of this schema version",
                 });
             }
         }
@@ -703,12 +736,73 @@ mod tests {
     #[test]
     fn an_unknown_schema_version_is_refused_before_the_config_is_read() {
         let body = serde_json::to_vec(&json!({
-            "imageFamily": FAMILY, "schemaVersion": 2, "config": "something new",
+            "imageFamily": FAMILY, "schemaVersion": 3, "config": "something new",
         }))
         .unwrap();
         let refusal = parse_image_config(&body).unwrap_err();
-        assert_eq!(refusal, Refusal::UnknownSchemaVersion("2".into()));
-        assert!(refusal.to_string().contains("version 2"));
+        assert_eq!(refusal, Refusal::UnknownSchemaVersion("3".into()));
+        assert!(refusal.to_string().contains("version 3"));
+    }
+
+    fn parse_version(version: u64, config: Value) -> Result<ImageConfig, Refusal> {
+        parse_image_config(
+            &serde_json::to_vec(&json!({
+                "imageFamily": FAMILY, "schemaVersion": version, "config": config,
+            }))
+            .unwrap(),
+        )
+    }
+
+    const LOG_GROUP: &str = "//observability.origincloudapis.eu/projects/p-1/regions/eu-central1/\
+                             logGroups/web.prod";
+
+    #[test]
+    fn version_2_names_a_log_group() {
+        let config = parse_version(
+            2,
+            json!({ "image": "nginx", "logging": { "log_group": LOG_GROUP } }),
+        )
+        .unwrap();
+        let group = config.log_group.unwrap();
+        assert_eq!((group.name(), group.region()), (LOG_GROUP, "eu-central1"));
+        for without in [
+            json!({ "image": "nginx" }),
+            json!({ "image": "nginx", "logging": {} }),
+            json!({ "image": "nginx", "logging": null }),
+        ] {
+            assert_eq!(parse_version(2, without).unwrap().log_group, None);
+        }
+    }
+
+    #[test]
+    fn logging_of_another_shape_or_version_is_refused() {
+        let logging = json!({ "log_group": LOG_GROUP });
+        let refused = |version, logging: &Value| {
+            let config = json!({ "image": "nginx", "logging": logging });
+            match parse_version(version, config) {
+                Err(Refusal::Invalid { field, .. }) => field,
+                other => panic!("{logging}: {other:?}"),
+            }
+        };
+        assert_eq!(refused(1, &logging), "config.logging");
+        assert_eq!(refused(2, &json!("x")), "config.logging");
+        assert_eq!(
+            refused(2, &json!({ "level": "info" })),
+            "config.logging.level"
+        );
+        for name in [
+            "web",
+            "//observability.example.com/projects/p/regions/r/logGroups/g",
+            "//observability.origincloudapis.eu/projects/p/logGroups/g",
+            "//observability.origincloudapis.eu/projects/p/regions/r.example.com/logGroups/g",
+            "//observability.origincloudapis.eu/projects/p/regions/r/logGroups/",
+            "//observability.origincloudapis.eu/projects/p/regions/r/logGroups/g\r\nx: y",
+        ] {
+            assert_eq!(
+                refused(2, &json!({ "log_group": name })),
+                "config.logging.log_group"
+            );
+        }
     }
 
     #[test]

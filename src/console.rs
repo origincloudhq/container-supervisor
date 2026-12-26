@@ -56,6 +56,11 @@ impl Timestamps for SystemTimestamps {
     }
 }
 
+/// One message is one line: keep a message from forging another.
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
 /// Formats seconds since the epoch as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn format_unix_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -90,7 +95,19 @@ struct State {
     closed: bool,
 }
 
+/// Who else hears the supervisor's own messages ([`Console::mirror`]).
+enum Mirror {
+    /// Not known yet: they are kept for it.
+    Undecided(Vec<String>),
+    Off,
+    To(Box<dyn Fn(&str) + Send>),
+}
+
+/// Messages kept while the mirror is undecided.
+const MAX_KEPT: usize = 100;
+
 struct Shared {
+    mirror: Mutex<Mirror>,
     state: Mutex<State>,
     wake: Condvar,
     clock: Box<dyn Timestamps>,
@@ -118,6 +135,7 @@ impl Console {
     pub fn with_timestamps(capacity: usize, clock: Box<dyn Timestamps>) -> Self {
         Console {
             shared: Arc::new(Shared {
+                mirror: Mutex::new(Mirror::Undecided(Vec::new())),
                 state: Mutex::new(State {
                     supervisor: VecDeque::new(),
                     container: VecDeque::new(),
@@ -142,8 +160,7 @@ impl Console {
 
     fn format_line(&self, source: Source, text: &str) -> String {
         let mut line = format!("{} {}: {}", self.shared.clock.now(), source.as_str(), text);
-        // One message is one line: keep a message from forging another.
-        line = line.replace(['\r', '\n'], " ");
+        line = one_line(&line);
         line.push('\n');
         line
     }
@@ -153,6 +170,33 @@ impl Console {
         let line = self.format_line(Source::Supervisor, text);
         self.lock().supervisor.push_back(line);
         self.shared.wake.notify_one();
+        match &mut *self.lock_mirror() {
+            Mirror::Undecided(kept) if kept.len() < MAX_KEPT => kept.push(one_line(text)),
+            Mirror::Undecided(_) | Mirror::Off => {}
+            Mirror::To(mirror) => mirror(&one_line(text)),
+        }
+    }
+
+    fn lock_mirror(&self) -> MutexGuard<'_, Mirror> {
+        self.shared
+            .mirror
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Hands the supervisor's own messages to `mirror` too, those written so
+    /// far first.
+    pub fn mirror(&self, mirror: impl Fn(&str) + Send + 'static) {
+        let mut slot = self.lock_mirror();
+        if let Mirror::Undecided(kept) = &*slot {
+            kept.iter().for_each(|text| mirror(text));
+        }
+        *slot = Mirror::To(Box::new(mirror));
+    }
+
+    /// There is no mirror: nothing is kept for one.
+    pub fn no_mirror(&self) {
+        *self.lock_mirror() = Mirror::Off;
     }
 
     /// Writes one line of container output; it is dropped, and the gap
@@ -325,6 +369,18 @@ mod tests {
         c.close();
         let out = String::from_utf8(handle.join().unwrap()).unwrap();
         assert_eq!(out, "T supervisor: one\nT stdout: two\n");
+    }
+
+    #[test]
+    fn a_mirror_hears_the_supervisors_messages_from_the_first_on() {
+        let c = console(1024);
+        c.supervisor("before\nit");
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let into = heard.clone();
+        c.mirror(move |text| into.lock().unwrap().push(text.to_string()));
+        c.supervisor("after");
+        c.container(Source::Stdout, "not the supervisor's");
+        assert_eq!(*heard.lock().unwrap(), ["before it", "after"]);
     }
 
     #[test]

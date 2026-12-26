@@ -1,0 +1,22 @@
+[package]
+name = "origin-log-shipper"
+version = "0.1.0"
+edition = "2024"
+description = "Ships the systemd journal to an OTLP/HTTP logs endpoint"
+license = "Apache-2.0"
+repository = "https://github.com/origincloudhq/container-supervisor"
+publish = false
+
+[dependencies]
+# OTLP's protobuf messages, gzipped.
+prost = "0.14"
+flate2 = "1"
+# HTTPS: rustls with ring, the server's certificate checked against the CA
+# certificates of the OS.
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

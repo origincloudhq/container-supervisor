@@ -1,4 +1,4 @@
-//! The domain model of schema version 1 of the container OS family.
+//! The domain model of schema versions 1 and 2 of the container OS family.
 //!
 //! These types are what the rest of the supervisor works with. They are
 //! built from the metadata service's JSON by [`super::parse`], which owns
@@ -220,9 +220,54 @@ pub struct ContainerConfig {
     pub registry_credentials: Option<SecretRef>,
 }
 
+/// The log group the instance's logs are shipped to (schema version 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogGroup {
+    name: String,
+    region: String,
+}
+
+impl LogGroup {
+    /// `None` unless `name` is a log group's full name,
+    /// `//observability.origincloudapis.eu/projects/{project}/regions/{region}/logGroups/{log_group}`.
+    /// The region becomes part of a host name and the name a header's value,
+    /// so both are held to that.
+    pub fn new(name: &str) -> Option<Self> {
+        let path = name.strip_prefix("//observability.origincloudapis.eu/")?;
+        let made_of = |id: &str, more: &[u8]| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || more.contains(&b))
+        };
+        match path.split('/').collect::<Vec<_>>()[..] {
+            ["projects", p, "regions", r, "logGroups", g]
+                if made_of(p, b"-_") && made_of(r, b"-") && made_of(g, b"-_.") =>
+            {
+                Some(LogGroup {
+                    name: name.to_string(),
+                    region: r.to_string(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The full name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+}
+
 /// What the metadata service answered, understood.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageConfig {
     pub image_family: String,
     pub container: ContainerConfig,
+    /// `logging.log_group`; nothing is shipped without it.
+    pub log_group: Option<LogGroup>,
 }

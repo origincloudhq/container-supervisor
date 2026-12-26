@@ -16,6 +16,8 @@ and the image's SBOM points at this source, which anyone can build.
   `GET /origin/v1/image-config`.
 - Prepares what the container needs, starts it through containerd, and keeps
   it running.
+- Ships the instance's logs to a log group, if the configuration names one, see
+  [Logs](#logs).
 
 ## What it does not do
 
@@ -32,8 +34,8 @@ The daemon is being built in parts. It reads and understands its block from the
 metadata service and writes its messages to the serial console (`/dev/ttyS0`);
 it pulls the block's image through containerd's gRPC API, by digest, or
 by a tag resolved once per instance and recorded under `/var/lib/origin/`, and
-writes the digest that runs to the console; refusals (a family that is not a container OS family, an unknown schema
-version) are written there too, and it keeps
+writes the digest that runs to the console; refusals (a family that is not a container OS family, a schema version other
+than 1 and 2) are written there too, and it keeps
 running instead of exiting into a restart loop. It then waits for each volume
 of `volumeMounts` (`/dev/disk/by-id/virtio-<volume id>`), gives a blank one an
 ext4 file system, mounts ext4 and XFS at `/var/lib/origin/volumes/<volume id>`
@@ -57,6 +59,53 @@ ten minutes (a start that fails, and a failed pull, use the same delays). With
 powers the instance off with `poweroff`. On `SIGTERM`, the OS shutting down, the
 container gets `SIGTERM`, 30 seconds to stop, then `SIGKILL`, and the supervisor
 ends after it; the systemd unit's `TimeoutStopSec` must be longer than that.
+
+## Logs
+
+The journal of the container OS is in RAM and the serial console keeps little:
+both are gone with the instance. With schema version 2 of the container family,
+the configuration can name a log group to keep the logs in:
+
+```json
+{ "logging": { "log_group": "//observability.origincloudapis.eu/projects/{project}/regions/{region}/logGroups/{log_group}" } }
+```
+
+Without it nothing is shipped. With it, these go to the log group:
+
+- the container's stdout and stderr, marked `log.iostream`;
+- the supervisor's own messages, which it then writes to the journal as well as
+  to the console;
+- every journal entry of priority `warning` or more severe, the kernel's
+  included.
+
+They are sent as OTLP/HTTP (protobuf, gzip) in batches to
+`https://observability.{region}.origincloud.zone/v1/logs`, the region being the
+log group's, with the header `x-origincloud-log-group` and the access token of
+the instance's service account, which needs to be allowed to write to the
+group. No static key is used, and no resource attribute names the instance: the
+platform derives the resource from the credential.
+
+- **The journal is the only buffer.** Shipping reads it from a remembered
+  position, at most one batch ahead. An endpoint that is slow or gone never
+  blocks or slows the container. When the journal wraps before entries are
+  sent, one entry says how many were lost.
+- `429`, `502`, `503`, `504` and no answer are retried, with delays doubling to
+  five minutes and no sooner than `Retry-After` says.
+- Any other refusal can't succeed: the batch is dropped and the console says
+  so once, as it does for entries a partial success refuses. So a wrong log
+  group or a missing permission loses what is refused, not the whole journal:
+  the batches after it are held back with the same doubling delays.
+- When the OS shuts down, what is left is sent after the container has stopped,
+  for at most 10 seconds.
+- What the container prints is shipped as it is. The supervisor puts no secret
+  value and no token into a message or a request's body.
+
+A batch that was answered but whose position could not be saved before the
+supervisor ended is sent again.
+
+The reading, batching and sending are the crate
+[`origin-log-shipper`](crates/log-shipper), which knows nothing of the
+supervisor.
 
 ## Private registries
 
@@ -181,7 +230,9 @@ cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-CI runs the last three on every pull request and on `main`. It also starts a
+CI runs the last three on every pull request and on `main`. It also reads the
+runner's journal with `crates/log-shipper/tests/journald.rs`, which is ignored
+by default because it needs journald and the right to read it. It also starts a
 pinned containerd and runs `tests/containerd.rs` against it, which runs real
 containers; the test is ignored by default because it needs root, containerd,
 runc and a registry. It is built for musl, since it binds the supervisor's
