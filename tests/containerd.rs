@@ -30,6 +30,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -186,6 +187,8 @@ static CONTAINER: Mutex<()> = Mutex::new(());
 const REGISTRY: &str = "public.ecr.aws";
 const REPOSITORY: &str = "docker/library/busybox";
 const TAG: &str = "1.36";
+/// How long a test waits for something before it fails.
+const PATIENCE: Duration = Duration::from_secs(120);
 const MANY_LAYERS_DIGEST: &str =
     "sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929";
 
@@ -220,19 +223,28 @@ fn container(image: ImageRef) -> ContainerConfig {
     }
 }
 
+/// [`ensure_image`] retries for as long as it takes, so it has a thread of its
+/// own, which a test that gave up waiting leaves behind.
 fn pull(image: &ImageRef, state: &Path, console: &Console) -> PinnedImage {
-    let mut puller = ContainerdPuller::new(socket()).expect("a runtime");
-    ensure_image(
-        image,
-        &mut puller,
-        &BlockCredentials {
-            fetcher: &stub_sources().secrets,
-            reference: None,
-        },
-        &DigestRecord::new(state),
-        &SystemClock::new(),
-        console,
-    )
+    let (sender, pulled) = channel();
+    let (wanted, state, into) = (image.clone(), state.to_path_buf(), console.clone());
+    std::thread::spawn(move || {
+        let mut puller = ContainerdPuller::new(socket()).expect("a runtime");
+        let _ = sender.send(ensure_image(
+            &wanted,
+            &mut puller,
+            &BlockCredentials {
+                fetcher: &stub_sources().secrets,
+                reference: None,
+            },
+            &DigestRecord::new(state),
+            &SystemClock::new(),
+            &into,
+        ));
+    });
+    pulled
+        .recv_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("no image {image:?}: {}", said_by(console, &mut Vec::new())))
 }
 
 struct Run {
@@ -870,6 +882,31 @@ fn collect_journal(socket: &Path) -> Arc<Mutex<Vec<String>>> {
     entries
 }
 
+/// Ends what a panicking test leaves running. A `thread::scope` joins its
+/// threads before the panic goes on, and they run until they are told to stop,
+/// so this is declared inside the scope. Left running, the containers would
+/// also be in the next test's way.
+struct StopOnPanic<'a> {
+    shutdown: &'a Shutdown,
+    sidecars: &'a Sidecars<Platform>,
+    /// The main container's socket, in a test that runs one.
+    main: Option<&'a Path>,
+    console: &'a Console,
+}
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        self.shutdown.request();
+        if let Some(socket) = self.main {
+            stop_container(socket, &SystemClock::new(), self.console);
+        }
+        self.sidecars.stop();
+    }
+}
+
 /// Waits until `text` is in what `read` adds up to.
 fn wait_for(text: &str, mut read: impl FnMut() -> String) {
     let started = std::time::Instant::now();
@@ -878,10 +915,7 @@ fn wait_for(text: &str, mut read: impl FnMut() -> String) {
         if all.contains(text) {
             return;
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(120),
-            "{text:?} not in {all}"
-        );
+        assert!(started.elapsed() < PATIENCE, "{text:?} not in {all}");
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -965,12 +999,28 @@ fn runs_sidecars_beside_the_main_container() {
     ]);
 
     let shutdown = Shutdown::new();
-    assert!(sidecars.start(&shutdown));
     let sink = Arc::new(JournalAndConsole::new(
         Journal::new(&socket, "origin-container").unwrap(),
         console.clone(),
     ));
     std::thread::scope(|scope| {
+        let _stop = StopOnPanic {
+            shutdown: &shutdown,
+            sidecars: &sidecars,
+            main: Some(&paths.socket),
+            console: &console,
+        };
+        let starting = scope.spawn(|| sidecars.start(&shutdown));
+        let waiting = std::time::Instant::now();
+        while !starting.is_finished() {
+            assert!(
+                waiting.elapsed() < PATIENCE,
+                "the sidecars have not started: {}",
+                said_by(&console, &mut said)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(starting.join().unwrap());
         let main = scope.spawn(|| {
             run_container(
                 &config,
@@ -1043,6 +1093,12 @@ fn a_sidecar_whose_image_cannot_be_pulled_holds_back_what_comes_after() {
 
     let shutdown = Shutdown::new();
     std::thread::scope(|scope| {
+        let _stop = StopOnPanic {
+            shutdown: &shutdown,
+            sidecars: &sidecars,
+            main: None,
+            console: &console,
+        };
         let starting = scope.spawn(|| sidecars.start(&shutdown));
         wait_for("sidecar second: pull of image", || {
             said_by(&console, &mut said)
